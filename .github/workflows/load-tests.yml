@@ -19,9 +19,16 @@ jobs:
       - name: Install backend & load test dependencies
         run: |
           python -m venv backend/venv
-          backend/venv/bin/pip install -r backend/requirements.txt opencv-python-headless pillow numpy email-validator
+          backend/venv/bin/python -m pip install --upgrade pip
+          backend/venv/bin/python -m pip install -r backend/requirements.txt opencv-python-headless pillow numpy email-validator
           python -m venv .venv
-          .venv/bin/pip install locust
+          .venv/bin/python -m pip install locust
+      - name: Verify backend Python environment
+        run: |
+          if ! backend/venv/bin/python -c "import fastapi, uvicorn, cv2, PIL; print('Backend dependencies OK')"; then
+            echo "ERROR: Required backend modules (fastapi, uvicorn, cv2, PIL) failed to import in backend/venv." >&2
+            exit 1
+          fi
       - name: Run Locust 300-case benchmark
         run: |
           .venv/bin/python qa_testing/load/run_load_tests.py

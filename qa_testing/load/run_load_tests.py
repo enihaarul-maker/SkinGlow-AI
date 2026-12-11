@@ -26,13 +26,14 @@ if str(REPO_ROOT) not in sys.path:
 
 def _python_has_modules(python_exe: Path, modules: tuple[str, ...]) -> bool:
     """Return True if the given Python interpreter can locate every required module."""
-    if python_exe.resolve() == Path(sys.executable).resolve():
+    # Compare absolute paths without .resolve() so Linux venv symlinks are not collapsed to one base binary.
+    if os.path.abspath(python_exe) == os.path.abspath(sys.executable):
         return all(importlib.util.find_spec(mod) is not None for mod in modules)
     check = (
         "import importlib.util, sys; "
         "sys.exit(0 if all(importlib.util.find_spec(m) is not None for m in sys.argv[1:]) else 1)"
     )
-    res = subprocess.run([str(python_exe), "-c", check, *modules], capture_output=True)
+    res = subprocess.run([os.path.abspath(python_exe), "-c", check, *modules], capture_output=True)
     return res.returncode == 0
 
 
