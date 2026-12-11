@@ -5,12 +5,12 @@ on:
 
 jobs:
   appium-android-suite:
-    runs-on: macos-14
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.24.0'
+          flutter-version: '3.44.0'
           channel: 'stable'
       - uses: actions/setup-node@v4
         with:
@@ -20,7 +20,9 @@ jobs:
           python-version: '3.11'
       - name: Build Android Debug APK
         working-directory: skinanalysis
-        run: flutter build apk --debug --no-pub
+        run: |
+          flutter pub get
+          flutter build apk --debug --no-pub
       - name: Install Appium Server & Python Client
         run: |
           npm install -g appium
