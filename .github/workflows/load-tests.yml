@@ -1,0 +1,33 @@
+name: Load Testing (Locust)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'backend/**'
+      - 'qa_testing/load/**'
+
+jobs:
+  locust-load-suite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install backend & load test dependencies
+        run: |
+          python -m venv backend/venv
+          backend/venv/bin/pip install -r backend/requirements.txt opencv-python-headless pillow numpy
+          python -m venv .venv
+          .venv/bin/pip install locust
+      - name: Run Locust 300-case benchmark
+        run: |
+          .venv/bin/python qa_testing/load/run_load_tests.py
+      - name: Upload Load Excel Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: skinglow-load-report
+          path: qa_testing/reports/SkinGlow_Load_Testing_Report.xlsx

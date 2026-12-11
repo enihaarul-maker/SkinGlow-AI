@@ -1,0 +1,39 @@
+name: Selenium Web Automation (Chrome)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'skinanalysis/lib/**'
+      - 'skinanalysis/web/**'
+      - 'qa_testing/web_selenium/**'
+
+jobs:
+  selenium-chrome-suite:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.0'
+          channel: 'stable'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build Flutter Web bundle
+        working-directory: skinanalysis
+        run: flutter build web --no-pub
+      - name: Install backend & Selenium dependencies
+        run: |
+          python -m venv backend/venv
+          backend/venv/bin/pip install -r backend/requirements.txt opencv-python-headless pillow numpy email-validator
+          python -m venv .venv
+          .venv/bin/pip install selenium
+      - name: Execute Selenium Chrome suite
+        run: .venv/bin/python qa_testing/web_selenium/run_web_selenium_tests.py
+      - name: Upload Selenium Excel Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: skinglow-selenium-web-report
+          path: qa_testing/reports/SkinGlow_Selenium_Web_Testing_Report.xlsx

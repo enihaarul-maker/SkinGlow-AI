@@ -1,0 +1,45 @@
+name: Appium Android Testing (UiAutomator2)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  appium-android-suite:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.0'
+          channel: 'stable'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build Android Debug APK
+        working-directory: skinanalysis
+        run: flutter build apk --debug --no-pub
+      - name: Install Appium Server & Python Client
+        run: |
+          npm install -g appium
+          appium driver install uiautomator2
+          python -m venv .venv
+          .venv/bin/pip install Appium-Python-Client
+      - name: Execute Appium Suite on Android Emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          target: google_apis
+          arch: x86_64
+          script: |
+            appium --port 4723 &
+            sleep 5
+            .venv/bin/python qa_testing/mobile_appium/run_mobile_appium_tests.py
+      - name: Upload Appium Android Excel Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: skinglow-appium-android-report
+          path: qa_testing/reports/SkinGlow_Appium_Android_Testing_Report.xlsx
