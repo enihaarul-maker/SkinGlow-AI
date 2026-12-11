@@ -36,8 +36,29 @@ jobs:
           target: google_apis
           arch: x86_64
           script: |
-            appium --port 4723 &
+            adb wait-for-device
+            for i in $(seq 1 60); do
+              if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ] && adb shell pm path android >/dev/null 2>&1; then
+                echo "Android emulator fully booted and package manager ready."
+                break
+              fi
+              sleep 2
+            done
+            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" != "1" ]; then
+              echo "ERROR: Android emulator did not finish booting cleanly." >&2
+              exit 1
+            fi
             sleep 5
+            appium --port 4723 &
+            APPIUM_PID=$!
+            trap "kill $APPIUM_PID >/dev/null 2>&1 || true" EXIT
+            for i in $(seq 1 30); do
+              if curl -sf http://127.0.0.1:4723/status >/dev/null 2>&1; then
+                echo "Appium server ready on port 4723."
+                break
+              fi
+              sleep 1
+            done
             .venv/bin/python qa_testing/mobile_appium/run_mobile_appium_tests.py
       - name: Upload Appium Android Excel Report
         if: always()

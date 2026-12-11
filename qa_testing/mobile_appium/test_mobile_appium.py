@@ -101,6 +101,9 @@ def build_android_capabilities(device_name: str, apk_path: str | None = None) ->
         "appium:noReset": True,
         "appium:autoGrantPermissions": False,
         "appium:newCommandTimeout": 120,
+        "appium:uiautomator2ServerLaunchTimeout": 120000,
+        "appium:uiautomator2ServerInstallTimeout": 120000,
+        "appium:adbExecTimeout": 120000,
     }
     if apk_path:
         caps["appium:app"] = apk_path
