@@ -1,0 +1,38 @@
+# ==============================================================================
+# Skin Glow Backend - .gitignore
+# ==============================================================================
+
+# Credentials & Secrets (STRICTLY EXCLUDED)
+.env
+.env.*
+*.env
+**/.env
+**/.env.*
+# Allow templates only
+!**/.env.example
+!.env.example
+
+# Local SQLite Databases
+*.db
+*.sqlite
+*.sqlite3
+skinglow_dev.db
+
+# Virtual Environments
+venv/
+env/
+.venv/
+
+# Python Cache & Testing
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+
+# Logs & Temp files
+*.log
+*.tmp
+
+# Private Secure Storage (User Uploads - Never commit facial images)
+storage/
+uploads/

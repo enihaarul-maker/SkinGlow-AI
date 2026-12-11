@@ -1,0 +1,45 @@
+name: skinanalysis
+description: "AI-Based Smart Skin Analysis and Recommendation System"
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.12.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  google_generative_ai: ^0.4.7
+  sqflite: ^2.4.2
+  shared_preferences: ^2.5.5
+  fl_chart: ^1.2.0
+  image_picker: ^1.2.2
+  path_provider: ^2.1.5
+  path: ^1.9.0
+  intl: ^0.20.2
+  crypto: ^3.0.7
+  mime: ^1.0.0
+  sqflite_common_ffi: ^2.4.0+3
+  sqlite3_flutter_libs: ^0.6.0+eol
+  http: ^1.2.0
+  flutter_secure_storage: ^9.0.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  flutter_launcher_icons: ^0.14.4
+
+flutter_launcher_icons:
+  android: true
+  ios: true
+  image_path: "assets/icon/app_icon.png"
+  adaptive_icon_background: "#FFFFFF"
+  adaptive_icon_foreground: "assets/icon/app_icon.png"
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icon/
+    - assets/data/

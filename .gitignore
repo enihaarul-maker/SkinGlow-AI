@@ -1,0 +1,79 @@
+# ==============================================================================
+# Skin Glow - Root .gitignore
+# ==============================================================================
+
+# Credentials & Environment Variables (STRICTLY EXCLUDED)
+.env
+.env.*
+*.env
+**/.env
+**/.env.*
+**/local.env
+# Allow documented templates only
+!**/.env.example
+!.env.example
+
+# Local Database Files & SQLite
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+skinglow_dev.db
+*.db_temp
+
+# Project Safety Snapshots & Backups (May contain legacy secrets)
+skinanalysis_backup/
+*_backup/
+*.bak
+*.backup
+
+# Temporary Files & Auth Tokens
+*.tmp
+*.temp
+old_token.tmp
+storage/
+uploads/
+
+# Python Virtual Environments & Packages
+venv/
+env/
+ENV/
+.venv/
+backend/venv/
+backend/env/
+/Lib/
+site-packages/
+
+# Python Bytecode & Caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+
+# Flutter / Dart Build & Cache
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+build/
+skinanalysis/build/
+skinanalysis/.dart_tool/
+skinanalysis/.pub/
+
+# Operating System & IDE
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+.DS_Store
+Thumbs.db
+*.log
