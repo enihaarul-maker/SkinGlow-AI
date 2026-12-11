@@ -22,7 +22,9 @@ jobs:
           python-version: '3.11'
       - name: Build Flutter Web bundle
         working-directory: skinanalysis
-        run: flutter build web --no-pub
+        run: |
+          flutter pub get
+          flutter build web --no-pub
       - name: Install backend & Selenium dependencies
         run: |
           python -m venv backend/venv
