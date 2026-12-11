@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -19,10 +20,81 @@ import uuid
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 BACKEND_DIR = REPO_ROOT / "backend"
-BACKEND_PY = BACKEND_DIR / "venv" / "Scripts" / "python.exe"
-LOCUST_CLI = REPO_ROOT / ".venv" / "Scripts" / "locust.exe"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+
+
+def _python_has_modules(python_exe: Path, modules: tuple[str, ...]) -> bool:
+    """Return True if the given Python interpreter can locate every required module."""
+    if python_exe.resolve() == Path(sys.executable).resolve():
+        return all(importlib.util.find_spec(mod) is not None for mod in modules)
+    check = (
+        "import importlib.util, sys; "
+        "sys.exit(0 if all(importlib.util.find_spec(m) is not None for m in sys.argv[1:]) else 1)"
+    )
+    res = subprocess.run([str(python_exe), "-c", check, *modules], capture_output=True)
+    return res.returncode == 0
+
+
+def resolve_backend_python(
+    required_modules: tuple[str, ...] = ("fastapi", "uvicorn", "cv2", "PIL"),
+) -> Path:
+    """Resolve a cross-platform Python interpreter with backend dependencies available."""
+    explicit = os.environ.get("BACKEND_PYTHON", "").strip()
+    if explicit:
+        explicit_path = Path(explicit)
+        if not explicit_path.is_file():
+            raise FileNotFoundError(f"BACKEND_PYTHON interpreter not found: {explicit_path}")
+        if not _python_has_modules(explicit_path, required_modules):
+            raise RuntimeError(f"BACKEND_PYTHON lacks required modules {required_modules}: {explicit_path}")
+        return explicit_path
+
+    candidates: list[Path] = [Path(sys.executable)]
+    venv_dirs = [BACKEND_DIR / "venv", BACKEND_DIR / ".venv", REPO_ROOT / ".venv"]
+    rel_bins = (
+        [Path("Scripts") / "python.exe", Path("bin") / "python", Path("bin") / "python3"]
+        if sys.platform == "win32"
+        else [Path("bin") / "python", Path("bin") / "python3", Path("Scripts") / "python.exe"]
+    )
+    for venv_dir in venv_dirs:
+        for rel in rel_bins:
+            candidates.append(venv_dir / rel)
+    for cmd_name in ("python3", "python"):
+        found = shutil.which(cmd_name)
+        if found:
+            candidates.append(Path(found))
+
+    seen: set[str] = set()
+    checked: list[str] = []
+    for cand in candidates:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        checked.append(key)
+        if cand.is_file() and _python_has_modules(cand, required_modules):
+            return cand
+
+    raise FileNotFoundError(
+        f"No Python interpreter found with modules {required_modules}. Checked: {checked}"
+    )
+
+
+def resolve_locust_command() -> list[str]:
+    """Resolve a cross-platform Locust CLI command without hardcoding Windows Paths."""
+    if importlib.util.find_spec("locust") is not None:
+        return [sys.executable, "-m", "locust"]
+
+    exe_name = "locust.exe" if sys.platform == "win32" else "locust"
+    sibling = Path(sys.executable).parent / exe_name
+    if sibling.is_file():
+        return [str(sibling)]
+
+    on_path = shutil.which("locust")
+    if on_path:
+        return [on_path]
+
+    raise FileNotFoundError("Locust executable/module not found in active Python environment or PATH.")
 
 import gevent
 from locust import HttpUser, task
@@ -34,8 +106,10 @@ from qa_testing.common.xlsx_reporter import TestCaseRecord, summarize_xlsx_repor
 REPORT_PATH = REPO_ROOT / "qa_testing" / "reports" / "SkinGlow_Load_Testing_Report.xlsx"
 
 
-def _load_synthetic_image_cache() -> dict[str, bytes]:
-    """Build deterministic fixture images via backend/venv's OpenCV+Pillow helper to avoid duplicate logic."""
+def _load_synthetic_image_cache(python_exe: Path | None = None) -> dict[str, bytes]:
+    """Build deterministic fixture images cleanly without hardcoding Windows venv paths."""
+    if python_exe is None:
+        python_exe = resolve_backend_python(("cv2", "numpy", "PIL"))
     script = (
         "import base64, json, sys; sys.path.insert(0, '.'); "
         "from qa_testing.common.synthetic_fixtures import make_synthetic_face_bytes as f; "
@@ -54,7 +128,7 @@ def _load_synthetic_image_cache() -> dict[str, bytes]:
         "}; "
         "print(json.dumps({k: base64.b64encode(v).decode() for k,v in imgs.items()}))"
     )
-    raw = subprocess.check_output([str(BACKEND_PY), "-c", script], cwd=str(REPO_ROOT), text=True)
+    raw = subprocess.check_output([str(python_exe), "-c", script], cwd=str(REPO_ROOT), text=True)
     decoded = json.loads(raw)
     return {k: base64.b64decode(v) for k, v in decoded.items()}
 
@@ -362,7 +436,11 @@ def _run_locust_wave(base_url: str, user_count: int, items: list[TestCaseRecord]
 
 def execute_all_load_cases() -> list[TestCaseRecord]:
     global _IMG_CACHE
-    _IMG_CACHE = _load_synthetic_image_cache()
+    backend_py = resolve_backend_python(("fastapi", "uvicorn", "cv2", "PIL"))
+    locust_cmd = resolve_locust_command()
+    print(f"[LOAD] Using backend Python: {backend_py}", flush=True)
+    print(f"[LOAD] Using Locust command: {' '.join(locust_cmd)}", flush=True)
+    _IMG_CACHE = _load_synthetic_image_cache(backend_py)
     cases = build_load_cases()
 
     temp_root = Path(tempfile.mkdtemp(prefix="skinglow_load_env_"))
@@ -380,7 +458,7 @@ def execute_all_load_cases() -> list[TestCaseRecord]:
     env_vars["UPLOAD_DIR"] = str(upload_dir)
 
     server_proc = subprocess.Popen(
-        [str(BACKEND_PY), "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+        [str(backend_py), "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
         cwd=str(BACKEND_DIR),
         env=env_vars,
         stdout=subprocess.PIPE,
@@ -396,7 +474,7 @@ def execute_all_load_cases() -> list[TestCaseRecord]:
         cli_csv = temp_root / "cli_stats"
         cli_res = subprocess.run(
             [
-                str(LOCUST_CLI),
+                *locust_cmd,
                 "-f",
                 str(REPO_ROOT / "qa_testing" / "load" / "locustfile.py"),
                 "--headless",
