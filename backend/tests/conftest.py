@@ -80,6 +80,9 @@ async def setup_db():
                     "Aborting to protect non-test database from schema modifications."
                 )
         await conn.run_sync(Base.metadata.create_all)
+        from app.main import _ensure_auth_schema_columns
+
+        await conn.run_sync(_ensure_auth_schema_columns)
 
     yield
 

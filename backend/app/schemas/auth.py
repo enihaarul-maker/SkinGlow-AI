@@ -1,12 +1,19 @@
 from datetime import datetime
 from typing import Optional
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 
 class UserRegisterRequest(BaseModel):
     email: EmailStr
     password: str = Field(..., min_length=6, max_length=128, description="User password")
     full_name: str = Field(..., min_length=2, max_length=100, description="Full name")
+
+    @field_validator("full_name", mode="before")
+    @classmethod
+    def strip_full_name(cls, v):
+        if isinstance(v, str):
+            return v.strip()
+        return v
 
 
 class UserLoginRequest(BaseModel):
