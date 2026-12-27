@@ -10,6 +10,7 @@ import uuid
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_current_active_user
 from app.core.config import settings
@@ -138,10 +139,10 @@ async def register(
 ):
     email_clean = data.email.lower().strip()
 
-    # Check existing email
-    result = await db.execute(select(User).where(User.email == email_clean))
-    existing_user = result.scalar_one_or_none()
-    if existing_user:
+    # Query only User.id and release the read-only DB transaction before CPU-bound bcrypt
+    existing_user_id = await db.scalar(select(User.id).where(User.email == email_clean))
+    await db.rollback()
+    if existing_user_id is not None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="An account with this email address already exists.",
@@ -159,7 +160,16 @@ async def register(
         token_version=1,
     )
     db.add(user)
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        await db.rollback()
+        if await db.scalar(select(User.id).where(User.email == email_clean)) is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="An account with this email address already exists.",
+            ) from exc
+        raise
 
     return UserResponse(
         id=str(user.id),
