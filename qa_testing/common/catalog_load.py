@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from qa_testing.common.xlsx_reporter import TestCaseRecord
 
 
@@ -57,7 +59,7 @@ def build_load_cases() -> list[TestCaseRecord]:
                 test_data=f"method={method}; path={path}; users={users}; spawn_rate={spawn_rate}; payload={td_note}",
                 expected_result=f"HTTP 200 OK with 0% unexpected 5xx failures and p95 response time <= {sla_ms} ms.",
                 priority=prio,
-                meta={"mode": "locust_op", "op": op_key, "users": users, "sla_ms": sla_ms, "expect_status": 200},
+                meta={"mode": "locust_op", "op": op_key, "users": users, "spawn_rate": spawn_rate, "sla_ms": sla_ms, "expect_status": 200},
             )
 
     # 2. Mixed User Journey & Weighted Locust TaskSets (LOAD-051 .. LOAD-100: 50 cases)
@@ -90,7 +92,7 @@ def build_load_cases() -> list[TestCaseRecord]:
                 test_data=f"taskset={j_key}; users={users}; spawn_rate={spawn}; profile={p_desc}",
                 expected_result=f"All weighted tasks succeed with 0 server errors and aggregate p95 <= {sla_ms} ms.",
                 priority=prio,
-                meta={"mode": "locust_journey", "journey": j_key, "users": users, "sla_ms": sla_ms, "variant": j_idx * 10 + p_idx},
+                meta={"mode": "locust_journey", "journey": j_key, "users": users, "spawn_rate": spawn, "sla_ms": sla_ms, "variant": j_idx * 10 + p_idx},
             )
 
     # 3. Skin Scan & Image Validation Concurrency (LOAD-101 .. LOAD-155: 55 cases)
@@ -118,7 +120,7 @@ def build_load_cases() -> list[TestCaseRecord]:
                 test_data=f"image_profile={img_key}; concurrency={conc}; expected_http={expected_code}",
                 expected_result=f"Returns deterministic HTTP {expected_code} cleanly across {conc} parallel requests in <= {sla_ms} ms without thread contention.",
                 priority=prio,
-                meta={"mode": "locust_image", "image_key": img_key, "users": conc, "expect_status": expected_code, "sla_ms": sla_ms},
+                meta={"mode": "locust_image", "image_key": img_key, "users": conc, "spawn_rate": conc, "expect_status": expected_code, "sla_ms": sla_ms},
             )
 
     # 4. History Pagination, Query Bounds & Asset Streaming (LOAD-156 .. LOAD-200: 45 cases)
@@ -133,7 +135,7 @@ def build_load_cases() -> list[TestCaseRecord]:
                 test_data=f"offset={s}; limit={lim}; users=8",
                 expected_result=f"HTTP 200 with items length <= {lim}, consistent total field, and p95 <= 350 ms.",
                 priority="Medium" if s > 20 else "High",
-                meta={"mode": "locust_history_page", "offset": s, "limit": lim, "users": 8, "sla_ms": 350},
+                meta={"mode": "locust_history_page", "offset": s, "limit": lim, "users": 8, "spawn_rate": 1, "sla_ms": 350},
             )
 
     # Remaining 20 cases in category 4: Scan detail + Scan image streaming concurrency
@@ -148,7 +150,7 @@ def build_load_cases() -> list[TestCaseRecord]:
             test_data=f"endpoint={ep}; users={users}; batch={idx_i}",
             expected_result="HTTP 200 OK with full payload bytes, 0 broken file handles, and p95 <= 400 ms.",
             priority="High",
-            meta={"mode": "locust_op", "op": mode, "users": users, "sla_ms": 400, "expect_status": 200},
+            meta={"mode": "locust_op", "op": mode, "users": users, "spawn_rate": 1, "sla_ms": 400, "expect_status": 200},
         )
 
     # 5. Auth, Bcrypt & Session Rotation Scaling (LOAD-201 .. LOAD-240: 40 cases)
@@ -168,7 +170,7 @@ def build_load_cases() -> list[TestCaseRecord]:
             test_data=f"auth_op={sub_type}; users={users}; expected_http={op_desc[2]}",
             expected_result=f"HTTP {op_desc[2]} cleanly handled with 0 DB lock failures and p95 <= {op_desc[3]} ms.",
             priority="Critical" if sub_type in ("login_bcrypt", "refresh_rotate") else "High",
-            meta={"mode": "locust_op", "op": sub_type, "users": users, "expect_status": op_desc[2], "sla_ms": op_desc[3]},
+            meta={"mode": "locust_op", "op": sub_type, "users": users, "spawn_rate": 1, "expect_status": op_desc[2], "sla_ms": op_desc[3]},
         )
 
     # 6. Error-Path & Negative Traffic Flood Resilience (LOAD-241 .. LOAD-270: 30 cases)
@@ -189,7 +191,7 @@ def build_load_cases() -> list[TestCaseRecord]:
                 test_data=f"negative_op={neg_key}; users={burst_u}; expected_http={code}",
                 expected_result=f"Fast deterministic HTTP {code} rejection in <= 250 ms with 0 unhandled exceptions.",
                 priority="High",
-                meta={"mode": "locust_op", "op": neg_key, "users": burst_u, "expect_status": code, "sla_ms": 250},
+                meta={"mode": "locust_op", "op": neg_key, "users": burst_u, "spawn_rate": burst_u, "expect_status": code, "sla_ms": 250},
             )
 
     # 7. Boundary Payloads, CORS Preflight & Recovery (LOAD-271 .. LOAD-300: 30 cases)
@@ -205,10 +207,12 @@ def build_load_cases() -> list[TestCaseRecord]:
                 test_data=f"op=profile_boundary; allergies_len={allergies_len}; users=5",
                 expected_result="HTTP 200 OK with persisted allergy length matching payload.",
                 priority="Medium",
-                meta={"mode": "locust_op", "op": "profile_boundary", "allergies_len": allergies_len, "users": 5, "expect_status": 200, "sla_ms": 350},
+                meta={"mode": "locust_op", "op": "profile_boundary", "allergies_len": allergies_len, "users": 5, "spawn_rate": 1, "expect_status": 200, "sla_ms": 350},
             )
         elif variant == 1:
-            origin = "http://localhost:8080" if r_idx % 2 == 0 else "http://10.245.134.167:8000"
+            primary_origin = os.environ.get("SKINGLOW_CORS_PRIMARY_ORIGIN", "").strip() or "http://localhost:8080"
+            secondary_origin = os.environ.get("SKINGLOW_CORS_SECONDARY_ORIGIN", "").strip() or "http://127.0.0.1:8080"
+            origin = primary_origin if r_idx % 2 == 0 else secondary_origin
             add(
                 category="Boundary Payloads & Recovery",
                 scenario=f"OPTIONS CORS preflight burst from {origin} (sample #{r_idx})",
@@ -216,7 +220,7 @@ def build_load_cases() -> list[TestCaseRecord]:
                 test_data=f"op=cors_preflight; origin={origin}; users=10",
                 expected_result="HTTP 200 OK with valid CORS response headers and p95 <= 150 ms.",
                 priority="Medium",
-                meta={"mode": "locust_op", "op": "cors_preflight", "origin": origin, "users": 10, "expect_status": 200, "sla_ms": 150},
+                meta={"mode": "locust_op", "op": "cors_preflight", "origin": origin, "users": 10, "spawn_rate": 10, "expect_status": 200, "sla_ms": 150},
             )
         else:
             add(
@@ -226,7 +230,7 @@ def build_load_cases() -> list[TestCaseRecord]:
                 test_data=f"op=recovery_probe; cycle={r_idx}; users=5",
                 expected_result="HTTP 200 healthy status with database='healthy' and zero stalled connections.",
                 priority="High",
-                meta={"mode": "locust_op", "op": "recovery_probe", "users": 5, "expect_status": 200, "sla_ms": 200},
+                meta={"mode": "locust_op", "op": "recovery_probe", "users": 5, "spawn_rate": 1, "expect_status": 200, "sla_ms": 200},
             )
 
     assert len(cases) == 300, f"Expected 300 LOAD cases, got {len(cases)}"
