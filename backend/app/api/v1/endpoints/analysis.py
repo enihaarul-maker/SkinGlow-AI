@@ -1,3 +1,4 @@
+import asyncio
 import json
 import uuid
 from datetime import datetime, timezone
@@ -7,6 +8,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, 
 from fastapi.responses import FileResponse
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import noload, selectinload
 
 from app.api.deps import get_current_active_user
 from app.core.config import settings
@@ -250,7 +252,8 @@ async def upload_image(
         )
 
     try:
-        report, _cv2_img, ext = image_processor.validate_and_analyze_quality(
+        report, _cv2_img, ext = await asyncio.to_thread(
+            image_processor.validate_and_analyze_quality,
             file_bytes=file_bytes,
             filename=file.filename or "",
             check_face=True,
@@ -271,7 +274,8 @@ async def upload_image(
         )
 
     # Save to private isolated storage
-    image_id, storage_key, _dest_path = image_processor.save_image_privately(
+    image_id, storage_key, _dest_path = await asyncio.to_thread(
+        image_processor.save_image_privately,
         file_bytes=file_bytes,
         extension=ext,
     )
@@ -315,7 +319,8 @@ async def analyze_skin_scan(
 
     # 1. Validation & Quality Verification
     try:
-        quality_report, cv2_img, ext = image_processor.validate_and_analyze_quality(
+        quality_report, cv2_img, ext = await asyncio.to_thread(
+            image_processor.validate_and_analyze_quality,
             file_bytes=file_bytes,
             filename=file.filename or "",
             check_face=True,
@@ -336,13 +341,15 @@ async def analyze_skin_scan(
         )
 
     # 2. Secure Private Storage
-    _image_id, storage_key, _dest_path = image_processor.save_image_privately(
+    _image_id, storage_key, _dest_path = await asyncio.to_thread(
+        image_processor.save_image_privately,
         file_bytes=file_bytes,
         extension=ext,
     )
 
     # 3. Explainable Computer Vision Analysis
-    analysis_result = skin_analyzer.analyze_facial_skin(
+    analysis_result = await asyncio.to_thread(
+        skin_analyzer.analyze_facial_skin,
         bgr_image=cv2_img,
         face_box=quality_report.face_box,
         quality_report=quality_report,
@@ -355,7 +362,8 @@ async def analyze_skin_scan(
     user_allergies = profile.allergies if profile else None
 
     # 5. Generate Skincare Routine
-    recommendation_items = recommendation_engine.generate_recommendations(
+    recommendation_items = await asyncio.to_thread(
+        recommendation_engine.generate_recommendations,
         metrics=analysis_result.metrics,
         skin_type=user_skin_type,
         allergies=user_allergies,
@@ -479,36 +487,60 @@ async def get_user_analysis_history(
     Retrieves the authenticated user's analysis history ordered by date.
     Strictly isolates data to the current user.
     """
-    # Count total scans for user
-    count_stmt = select(func.count(Analysis.id)).where(Analysis.user_id == current_user.id)
-    total_count = (await db.execute(count_stmt)).scalar() or 0
-
-    # Query analyses
+    # Fetch scalar history columns plus total matching row count in a single query
+    # so concurrent pagination avoids ORM relationship hydration and a second round-trip.
     query = (
-        select(Analysis)
+        select(
+            Analysis.id,
+            Analysis.image_s3_key,
+            Analysis.analyzed_at,
+            Analysis.overall_score,
+            Analysis.quality_status,
+            Analysis.confidence_score,
+            func.count(Analysis.id).over().label("_total_count"),
+        )
         .where(Analysis.user_id == current_user.id)
         .order_by(desc(Analysis.analyzed_at))
         .limit(limit)
         .offset(offset)
     )
-    result = await db.execute(query)
-    analyses = result.scalars().all()
+    rows = (await db.execute(query)).all()
+
+    if rows:
+        total_count = int(rows[0]._total_count or 0)
+        analysis_ids = [r.id for r in rows]
+        metrics_stmt = select(
+            AnalysisMetric.analysis_id,
+            AnalysisMetric.condition_name,
+            AnalysisMetric.score,
+        ).where(AnalysisMetric.analysis_id.in_(analysis_ids))
+        metrics_by_analysis: dict[uuid.UUID, dict[str, float]] = {}
+        for analysis_id, condition_name, score in (await db.execute(metrics_stmt)).all():
+            bucket = metrics_by_analysis.setdefault(analysis_id, {})
+            bucket[condition_name] = score
+    else:
+        metrics_by_analysis = {}
+        if offset > 0:
+            count_stmt = select(func.count(Analysis.id)).where(Analysis.user_id == current_user.id)
+            total_count = int((await db.execute(count_stmt)).scalar() or 0)
+        else:
+            total_count = 0
 
     items: list[AnalysisHistoryItem] = []
-    for a in analyses:
-        metrics_map = {m.condition_name: m for m in (a.metrics or [])}
+    for row in rows:
+        metrics_map = metrics_by_analysis.get(row.id, {})
         items.append(
             AnalysisHistoryItem(
-                id=str(a.id),
-                image_path=a.image_s3_key,
-                analysis_date=a.analyzed_at.isoformat(),
-                overall_score=a.overall_score,
-                acne_score=metrics_map.get("acne").score if "acne" in metrics_map else 70.0,
-                redness_score=metrics_map.get("redness").score if "redness" in metrics_map else 70.0,
-                dryness_score=metrics_map.get("dryness").score if "dryness" in metrics_map else 70.0,
-                dark_spots_score=metrics_map.get("dark_spots").score if "dark_spots" in metrics_map else 70.0,
-                quality_status=a.quality_status,
-                confidence_score=a.confidence_score,
+                id=str(row.id),
+                image_path=row.image_s3_key,
+                analysis_date=row.analyzed_at.isoformat(),
+                overall_score=row.overall_score,
+                acne_score=metrics_map.get("acne", 70.0),
+                redness_score=metrics_map.get("redness", 70.0),
+                dryness_score=metrics_map.get("dryness", 70.0),
+                dark_spots_score=metrics_map.get("dark_spots", 70.0),
+                quality_status=row.quality_status,
+                confidence_score=row.confidence_score,
             )
         )
 
@@ -568,7 +600,16 @@ async def get_analysis_image(
     - Image path is validated against traversal attacks.
     - File existence on disk is verified.
     """
-    query = select(Analysis).where(Analysis.id == analysis_id)
+    query = (
+        select(Analysis)
+        .options(
+            noload(Analysis.metrics),
+            noload(Analysis.recommendations),
+            noload(Analysis.image_metadata),
+            noload(Analysis.explanation_record),
+        )
+        .where(Analysis.id == analysis_id)
+    )
     result = await db.execute(query)
     analysis = result.scalar_one_or_none()
 

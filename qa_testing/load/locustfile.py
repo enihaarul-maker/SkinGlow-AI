@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 import uuid
@@ -12,10 +13,25 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from qa_testing.common.synthetic_fixtures import make_synthetic_face_bytes
 
-_VALID_FACE_BYTES = make_synthetic_face_bytes(400, 400, face_scale=0.60, img_format="JPEG")
-_CHECKER_BYTES = make_synthetic_face_bytes(320, 320, checkerboard=True, img_format="JPEG")
+def _load_cli_fixtures() -> tuple[bytes, bytes]:
+    fixtures_dir = os.environ.get("SKINGLOW_LOCUST_FIXTURES_DIR", "").strip()
+    if fixtures_dir:
+        base = Path(fixtures_dir)
+        face_path = base / "face.jpg"
+        checker_path = base / "checker.jpg"
+        if face_path.exists() and checker_path.exists():
+            return face_path.read_bytes(), checker_path.read_bytes()
+
+    from qa_testing.common.synthetic_fixtures import make_synthetic_face_bytes
+
+    return (
+        make_synthetic_face_bytes(400, 400, face_scale=0.60, img_format="JPEG"),
+        make_synthetic_face_bytes(320, 320, checkerboard=True, img_format="JPEG"),
+    )
+
+
+_VALID_FACE_BYTES, _CHECKER_BYTES = _load_cli_fixtures()
 
 
 class SkinGlowApiUser(HttpUser):

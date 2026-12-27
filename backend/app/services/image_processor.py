@@ -1,9 +1,10 @@
 import hashlib
 import io
 import os
-import uuid
 from pathlib import Path
+import threading
 from typing import Optional, Tuple
+import uuid
 import cv2
 import numpy as np
 from PIL import Image
@@ -26,36 +27,27 @@ class ImageProcessor:
     """Lightweight OpenCV and Pillow image validation and processing service."""
 
     def __init__(self):
-        # 1. Load OpenCV DNN YuNet Face Detector (ONNX)
+        # 1. Load OpenCV DNN YuNet Face Detector (ONNX) with thread-local cache for safe concurrency
         yunet_path = Path(__file__).resolve().parent.parent / "core" / "models" / "face_detection_yunet_2023mar.onnx"
         self.yunet_model_path = str(yunet_path)
-        self.yunet_detector = None
-        if yunet_path.exists():
-            try:
-                self.yunet_detector = cv2.FaceDetectorYN.create(
-                    str(yunet_path),
-                    "",
-                    (320, 320),
-                    score_threshold=0.6,
-                    nms_threshold=0.3,
-                    top_k=5000,
-                )
-            except Exception:
-                self.yunet_detector = None
+        self._yunet_exists = yunet_path.exists()
+        self._thread_local = threading.local()
+        self.yunet_detector = self._get_yunet_detector()
 
-        # 2. Load OpenCV Haar cascade frontal face detectors (corroborating fallback only)
-        cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
-        self.face_cascade = cv2.CascadeClassifier(cascade_path) if os.path.exists(cascade_path) else None
-        alt2_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_alt2.xml")
-        self.face_alt2_cascade = cv2.CascadeClassifier(alt2_path) if os.path.exists(alt2_path) else None
-        eye_path = os.path.join(cv2.data.haarcascades, "haarcascade_eye.xml")
-        self.eye_cascade = cv2.CascadeClassifier(eye_path) if os.path.exists(eye_path) else None
-
-        # 3. Load OpenCV Cat / Feline Face Detectors for animal/pet rejection
-        cat_cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalcatface.xml")
-        self.cat_cascade = cv2.CascadeClassifier(cat_cascade_path) if os.path.exists(cat_cascade_path) else None
-        cat_ext_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalcatface_extended.xml")
-        self.cat_extended_cascade = cv2.CascadeClassifier(cat_ext_path) if os.path.exists(cat_ext_path) else None
+        # 2 & 3. Configure thread-local OpenCV CascadeClassifiers (human Haar fallback + feline rejection)
+        self._cascade_paths = {
+            "face_cascade": os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml"),
+            "face_alt2_cascade": os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_alt2.xml"),
+            "eye_cascade": os.path.join(cv2.data.haarcascades, "haarcascade_eye.xml"),
+            "cat_cascade": os.path.join(cv2.data.haarcascades, "haarcascade_frontalcatface.xml"),
+            "cat_extended_cascade": os.path.join(cv2.data.haarcascades, "haarcascade_frontalcatface_extended.xml"),
+        }
+        self._cascade_exists = {k: os.path.exists(p) for k, p in self._cascade_paths.items()}
+        self._default_cascades: dict[str, Optional[cv2.CascadeClassifier]] = {}
+        for cname in self._cascade_paths:
+            clf = self._get_cascade_classifier(cname)
+            self._default_cascades[cname] = clf
+            setattr(self, cname, clf)
 
         # Ensure private upload storage directory exists
         settings.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -93,11 +85,13 @@ class ImageProcessor:
         at bounded scale, requiring stricter single-cascade evidence or dual-cascade consensus
         so synthetic/object textures are not misclassified as animals.
         """
-        if self.cat_cascade is None and self.cat_extended_cascade is None:
+        cat_cascade = self._get_cascade_classifier("cat_cascade")
+        cat_extended_cascade = self._get_cascade_classifier("cat_extended_cascade")
+        if cat_cascade is None and cat_extended_cascade is None:
             return []
 
         h, w = gray_img.shape[:2]
-        scale = min(1.0, 640.0 / float(max(1, max(w, h))))
+        scale = min(1.0, 320.0 / float(max(1, max(w, h))))
         if scale < 1.0:
             det_gray = cv2.resize(
                 gray_img,
@@ -110,38 +104,29 @@ class ImageProcessor:
         strong_boxes: list[Tuple[int, int, int, int]] = []
         c1_mod: list[Tuple[int, int, int, int]] = []
         c2_mod: list[Tuple[int, int, int, int]] = []
+        min_cat_side = max(24, int(round(45 * scale)))
 
-        for cas, mod_out in ((self.cat_cascade, c1_mod), (self.cat_extended_cascade, c2_mod)):
+        for cas, mod_out in ((cat_cascade, c1_mod), (cat_extended_cascade, c2_mod)):
             if cas is None or cas.empty():
                 continue
-            strict = cas.detectMultiScale(
+            rects, num_dets = cas.detectMultiScale2(
                 det_gray,
-                scaleFactor=1.1,
-                minNeighbors=6,
-                minSize=(45, 45),
-            )
-            if len(strict) > 0:
-                for (dx, dy, dw, dh) in strict:
-                    strong_boxes.append((
-                        int(round(dx / scale)),
-                        int(round(dy / scale)),
-                        max(1, int(round(dw / scale))),
-                        max(1, int(round(dh / scale))),
-                    ))
-            mod = cas.detectMultiScale(
-                det_gray,
-                scaleFactor=1.1,
+                scaleFactor=1.15,
                 minNeighbors=4,
-                minSize=(45, 45),
+                minSize=(min_cat_side, min_cat_side),
             )
-            if len(mod) > 0:
-                for (dx, dy, dw, dh) in mod:
-                    mod_out.append((
+            if len(rects) > 0:
+                counts = num_dets.flatten() if hasattr(num_dets, "flatten") else [4] * len(rects)
+                for (dx, dy, dw, dh), det_cnt in zip(rects, counts):
+                    mapped = (
                         int(round(dx / scale)),
                         int(round(dy / scale)),
                         max(1, int(round(dw / scale))),
                         max(1, int(round(dh / scale))),
-                    ))
+                    )
+                    mod_out.append(mapped)
+                    if int(det_cnt) >= 6:
+                        strong_boxes.append(mapped)
 
         if strong_boxes:
             return strong_boxes
@@ -269,12 +254,13 @@ class ImageProcessor:
         if any(self._box_iou(det_box, ab) >= 0.35 for ab in alt2_boxes):
             return True
 
-        if self.eye_cascade is not None and not self.eye_cascade.empty():
+        eye_cascade = self._get_cascade_classifier("eye_cascade")
+        if eye_cascade is not None and not eye_cascade.empty():
             upper_h = max(1, int(dh * 0.62))
             upper_roi = det_gray[dy : dy + upper_h, dx : dx + dw]
             if upper_roi.size > 0:
                 min_eye = max(12, int(dw * 0.12))
-                eyes = self.eye_cascade.detectMultiScale(
+                eyes = eye_cascade.detectMultiScale(
                     upper_roi,
                     scaleFactor=1.1,
                     minNeighbors=4,
@@ -318,6 +304,53 @@ class ImageProcessor:
 
         return True
 
+    def _get_cascade_classifier(self, name: str):
+        """
+        Return per-thread OpenCV CascadeClassifier instance so concurrent requests remain
+        thread-safe while preserving explicit monkeypatches on `self.<name>` in tests.
+        """
+        default_attr = getattr(self, "_default_cascades", {}).get(name)
+        if name in self.__dict__ and self.__dict__[name] is not default_attr:
+            return self.__dict__[name]
+
+        cache = getattr(self._thread_local, "cascades", None)
+        if cache is None:
+            cache = {}
+            self._thread_local.cascades = cache
+        if name in cache:
+            return cache[name]
+
+        if not self._cascade_exists.get(name, False):
+            cache[name] = None
+            return None
+        try:
+            clf = cv2.CascadeClassifier(self._cascade_paths[name])
+            cache[name] = clf
+            return clf
+        except Exception:
+            return None
+
+    def _get_yunet_detector(self):
+        """Return per-thread OpenCV FaceDetectorYN instance so concurrent requests remain thread-safe."""
+        detector = getattr(self._thread_local, "yunet_detector", None)
+        if detector is not None:
+            return detector
+        if not self._yunet_exists:
+            return None
+        try:
+            detector = cv2.FaceDetectorYN.create(
+                self.yunet_model_path,
+                "",
+                (320, 320),
+                score_threshold=0.6,
+                nms_threshold=0.3,
+                top_k=5000,
+            )
+            self._thread_local.yunet_detector = detector
+            return detector
+        except Exception:
+            return None
+
     def _run_yunet_scale(
         self,
         cv2_img: np.ndarray,
@@ -330,7 +363,8 @@ class ImageProcessor:
         Runs YuNet at a bounded detection resolution (with optional border padding for
         oversized close-up faces) and maps boxes/landmarks back to decoded pixel coords.
         """
-        if self.yunet_detector is None:
+        detector = self._get_yunet_detector()
+        if detector is None:
             return []
 
         scale = min(1.0, max_side / float(max(1, max(orig_w, orig_h))))
@@ -345,7 +379,7 @@ class ImageProcessor:
         pad_x = int(round(det_w * pad_fraction)) if pad_fraction > 0 else 0
         pad_y = int(round(det_h * pad_fraction)) if pad_fraction > 0 else 0
         if pad_x > 0 or pad_y > 0:
-            border_color = tuple(int(v) for v in np.median(det_img, axis=(0, 1)))
+            border_color = tuple(int(v) for v in np.median(det_img[::8, ::8], axis=(0, 1)))
             det_img = cv2.copyMakeBorder(
                 det_img,
                 pad_y,
@@ -357,8 +391,8 @@ class ImageProcessor:
             )
 
         canvas_h, canvas_w = det_img.shape[:2]
-        self.yunet_detector.setInputSize((canvas_w, canvas_h))
-        _ret, raw_faces = self.yunet_detector.detect(det_img)
+        detector.setInputSize((canvas_w, canvas_h))
+        _ret, raw_faces = detector.detect(det_img)
         if raw_faces is None or len(raw_faces) == 0:
             return []
 
@@ -745,12 +779,16 @@ class ImageProcessor:
                     )
                     max_pass1_ratio = max((f["area"] / img_area for f in best_faces), default=0.0)
                     if not best_faces or max_pass1_ratio < 0.04:
-                        closeup_faces = self._run_yunet_scale(
-                            cv2_img,
-                            width,
-                            height,
-                            max_side=320,
-                            pad_fraction=0.0,
+                        closeup_faces = (
+                            self._run_yunet_scale(
+                                cv2_img,
+                                width,
+                                height,
+                                max_side=320,
+                                pad_fraction=0.0,
+                            )
+                            if max(width, height) > 360
+                            else []
                         )
                         if not closeup_faces:
                             closeup_faces = self._run_yunet_scale(
@@ -839,7 +877,9 @@ class ImageProcessor:
                     )
 
             # B. Fallback to corroborated Haar Cascade if YuNet found no human faces and no animal detected
-            if len(valid_faces) == 0 and self.face_cascade is not None:
+            face_cascade = self._get_cascade_classifier("face_cascade")
+            face_alt2_cascade = self._get_cascade_classifier("face_alt2_cascade")
+            if len(valid_faces) == 0 and face_cascade is not None:
                 haar_scale = min(1.0, 1200.0 / float(max(1, max(width, height))))
                 if haar_scale < 1.0:
                     dw = max(1, int(round(width * haar_scale)))
@@ -847,24 +887,23 @@ class ImageProcessor:
                     det_gray = cv2.resize(gray, (dw, dh), interpolation=cv2.INTER_AREA)
                 else:
                     det_gray = gray
-                haar_faces = self.face_cascade.detectMultiScale(
+                haar_faces = face_cascade.detectMultiScale(
                     det_gray,
-                    scaleFactor=1.05,
+                    scaleFactor=1.08,
                     minNeighbors=5,
                     minSize=(50, 50),
                 )
-                alt2_boxes: list[Tuple[int, int, int, int]] = []
-                if self.face_alt2_cascade is not None and not self.face_alt2_cascade.empty():
-                    raw_alt2 = self.face_alt2_cascade.detectMultiScale(
-                        det_gray,
-                        scaleFactor=1.08,
-                        minNeighbors=5,
-                        minSize=(50, 50),
-                    )
-                    alt2_boxes = [(int(x), int(y), int(w_b), int(h_b)) for (x, y, w_b, h_b) in raw_alt2]
-
                 min_haar_orig_dim = 100 if self.yunet_detector is not None else 50
                 if len(haar_faces) > 0:
+                    alt2_boxes: list[Tuple[int, int, int, int]] = []
+                    if face_alt2_cascade is not None and not face_alt2_cascade.empty():
+                        raw_alt2 = face_alt2_cascade.detectMultiScale(
+                            det_gray,
+                            scaleFactor=1.08,
+                            minNeighbors=5,
+                            minSize=(50, 50),
+                        )
+                        alt2_boxes = [(int(x), int(y), int(w_b), int(h_b)) for (x, y, w_b, h_b) in raw_alt2]
                     haar_cat_boxes = self._detect_animal_boxes(gray)
                     for (dx, dy, dw_box, dh_box) in haar_faces:
                         fx = int(max(0, round(dx / haar_scale)))

@@ -6,9 +6,9 @@ import base64
 from dataclasses import dataclass
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
-import queue
 import shutil
 import socket
 import subprocess
@@ -98,7 +98,8 @@ def resolve_locust_command() -> list[str]:
     raise FileNotFoundError("Locust executable/module not found in active Python environment or PATH.")
 
 import gevent
-from locust import HttpUser, task
+from gevent.event import Event
+from locust import HttpUser, constant, task
 from locust.env import Environment
 
 from qa_testing.common.catalog_load import build_load_cases
@@ -155,6 +156,15 @@ def _wait_for_server(base_url: str, timeout_s: float = 20.0) -> None:
     raise RuntimeError(f"Ephemeral FastAPI backend failed to start at {base_url}")
 
 
+def _safe_json(resp: Any) -> dict[str, Any]:
+    """Safely parse JSON response bodies without raising on non-JSON payloads."""
+    try:
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
 def _aggregate_stats(env: Environment, case_id: str) -> tuple[int, int, float, float, float]:
     reqs = 0
     fails = 0
@@ -172,13 +182,79 @@ def _aggregate_stats(env: Environment, case_id: str) -> tuple[int, int, float, f
     return reqs, fails, avg_ms, max_p95, total_rps
 
 
+_HEAVY_OP_KEYS = frozenset({
+    "register_unique",
+    "auth_login",
+    "login_bcrypt",
+    "auth_token",
+    "change_pw_rotate",
+    "wrong_pw_login",
+})
+_HEAVY_JOURNEYS = frozenset({"auth_lifecycle", "scan_e2e"})
+_JOURNEY_REQS_PER_ITER = {
+    "read_heavy": 5,
+    "auth_lifecycle": 5,
+    "history_drill": 3,
+    "scan_e2e": 4,
+    "multi_client": 2,
+}
+
+
 @dataclass
-class WorkItem:
-    case: TestCaseRecord
+class CaseExecutionPlan:
+    user_count: int
+    spawn_rate: int
+    use_sync_barrier: bool
+    min_samples: int
+    reqs_per_iter: int
+    reps_per_user: int
+    planned_iterations: int
+    planned_requests: int
+    case_timeout_s: float
+
+
+def resolve_case_execution_plan(case: TestCaseRecord) -> CaseExecutionPlan:
+    """Compute isolated per-case concurrency, spawn rate, arrival mode, and p95 sample budget."""
+    meta = case.extra
+    user_count = max(1, int(meta.get("users", 1)))
+    spawn_raw = int(meta.get("spawn_rate", user_count))
+    spawn_rate = max(1, min(user_count, spawn_raw))
+    use_sync_barrier = user_count > 1 and spawn_rate >= user_count
+
+    mode = meta.get("mode")
+    reqs_per_iter = _JOURNEY_REQS_PER_ITER.get(meta.get("journey", ""), 1) if mode == "locust_journey" else 1
+    is_heavy = (
+        (mode == "locust_op" and meta.get("op") in _HEAVY_OP_KEYS)
+        or (mode == "locust_journey" and meta.get("journey") in _HEAVY_JOURNEYS)
+        or (
+            mode == "locust_image"
+            and int(meta.get("expect_status", 200)) == 200
+            and meta.get("image_key") != "upload_validate_512"
+        )
+    )
+    default_min = os.environ.get("LOAD_HEAVY_MIN_SAMPLES", "10") if is_heavy else os.environ.get("LOAD_MIN_SAMPLES", "20")
+    min_samples = max(1, int(default_min))
+    target_iters = max(user_count, math.ceil(min_samples / max(1, reqs_per_iter)))
+    reps_per_user = max(1, math.ceil(target_iters / user_count))
+    planned_iterations = user_count * reps_per_user
+    planned_requests = planned_iterations * reqs_per_iter
+    spawn_seconds = (user_count / spawn_rate) if spawn_rate > 0 else 0.0
+    case_timeout_s = max(float(os.environ.get("LOAD_CASE_TIMEOUT_S", "120.0")), spawn_seconds + 30.0)
+    return CaseExecutionPlan(
+        user_count=user_count,
+        spawn_rate=spawn_rate,
+        use_sync_barrier=use_sync_barrier,
+        min_samples=min_samples,
+        reqs_per_iter=reqs_per_iter,
+        reps_per_user=reps_per_user,
+        planned_iterations=planned_iterations,
+        planned_requests=planned_requests,
+        case_timeout_s=case_timeout_s,
+    )
 
 
 def _seed_worker_pool(base_url: str, pool_size: int, password: str) -> list[dict]:
-    """Provision a reusable pool of authenticated synthetic users + seed scans once before waves."""
+    """Provision distinct authenticated synthetic users + profiles + seeded scans."""
     import requests
 
     pool: list[dict] = []
@@ -187,147 +263,241 @@ def _seed_worker_pool(base_url: str, pool_size: int, password: str) -> list[dict
         email = f"pool.{i}.{uuid.uuid4().hex[:8]}@example.com"
         reg = sess.post(f"{base_url}/api/v1/auth/register", json={"email": email, "password": password, "full_name": f"Pool User {i}"})
         if reg.status_code != 201:
-            continue
+            raise RuntimeError(f"Failed seeding worker user {i} register: HTTP {reg.status_code} {reg.text[:160]}")
         lg = sess.post(f"{base_url}/api/v1/auth/login", json={"email": email, "password": password})
         if lg.status_code != 200:
-            continue
+            raise RuntimeError(f"Failed seeding worker user {i} login: HTTP {lg.status_code} {lg.text[:160]}")
         tok = lg.json()
         hdr = {"Authorization": f"Bearer {tok['access_token']}"}
-        sess.post(
+        prof = sess.post(
             f"{base_url}/api/v1/profile",
             headers=hdr,
             json={"age": 25, "gender": "Female", "height_cm": 165.0, "weight_kg": 56.0, "skin_type": "Combination", "allergies": "None"},
         )
+        if prof.status_code != 201:
+            raise RuntimeError(f"Failed seeding worker user {i} profile: HTTP {prof.status_code} {prof.text[:160]}")
         sc = sess.post(
             f"{base_url}/api/v1/analysis/scan",
             headers=hdr,
             files={"file": ("seed.jpg", _IMG_CACHE["face_300"], "image/jpeg")},
         )
+        scan_id = sc.json().get("id") if sc.status_code == 200 else None
+        if not scan_id:
+            raise RuntimeError(f"Failed seeding worker user {i} scan: HTTP {sc.status_code} {sc.text[:160]}")
         pool.append({
             "email": email,
             "password": password,
             "access": tok["access_token"],
             "refresh": tok["refresh_token"],
-            "scan_id": sc.json().get("id") if sc.status_code == 200 else None,
+            "scan_id": scan_id,
         })
     return pool
 
 
-def _run_locust_wave(base_url: str, user_count: int, items: list[TestCaseRecord], seed_pool: list[dict]) -> dict[str, tuple[int, int, float, float, float]]:
-    """Run a concurrency wave via real Locust Environment against isolated local server."""
-    q: queue.Queue[WorkItem] = queue.Queue()
-    for c in items:
-        reps = 1 if (len(items) > 25 or c.extra.get("mode") == "locust_image" or c.extra.get("op") in ("register_unique", "login_bcrypt", "auth_login", "auth_token", "change_pw_rotate")) else 2
-        for _ in range(reps):
-            q.put(WorkItem(case=c))
+def _run_case_isolated(
+    base_url: str,
+    case: TestCaseRecord,
+    seed_pool: list[dict],
+) -> tuple[CaseExecutionPlan, tuple[int, int, float, float, float]]:
+    """Run a single TestCaseRecord in an isolated Locust Environment at its exact user concurrency."""
+    plan = resolve_case_execution_plan(case)
+    user_count = plan.user_count
+    if len(seed_pool) < user_count:
+        raise RuntimeError(f"Seed pool size {len(seed_pool)} < required users {user_count} for {case.id}")
 
-    cred_q: queue.Queue[dict] = queue.Queue()
-    for entry in seed_pool:
-        cred_q.put(dict(entry))
+    slot_creds: dict[int, dict] = {i: dict(seed_pool[i]) for i in range(user_count)}
+    slot_iter = iter(range(user_count))
+    all_spawned = Event()
+    all_done = Event()
+    spawned_count = 0
+    completed_users = 0
 
-    class WaveUser(HttpUser):
+    class IsolatedCaseUser(HttpUser):
         host = base_url
+        wait_time = constant(0)
 
         def on_start(self) -> None:
-            try:
-                cred = cred_q.get_nowait()
-                self.email = cred["email"]
-                self.password = cred["password"]
-                self.access = cred["access"]
-                self.refresh = cred["refresh"]
-                self.scan_id = cred["scan_id"]
-            except queue.Empty:
-                self.email = f"wave.{uuid.uuid4().hex[:10]}@example.com"
-                self.password = seed_pool[0]["password"]
-                self.access = ""
-                self.refresh = ""
-                self.scan_id = None
-                reg = self.client.post("/api/v1/auth/register", json={"email": self.email, "password": self.password, "full_name": "Wave Worker"}, name="__setup__/register")
-                if reg.status_code == 201:
-                    lg = self.client.post("/api/v1/auth/login", json={"email": self.email, "password": self.password}, name="__setup__/login")
-                    if lg.status_code == 200:
-                        data = lg.json()
-                        self.access = data["access_token"]
-                        self.refresh = data["refresh_token"]
-                        self.scan_id = seed_pool[0]["scan_id"]
+            nonlocal spawned_count
+            from requests.adapters import HTTPAdapter
+
+            adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64)
+            self.client.mount("http://", adapter)
+            self.client.mount("https://", adapter)
+            slot_idx = next(slot_iter, None)
+            if slot_idx is None:
+                self._slot_idx = None
+                self._reps_remaining = 0
+                return
+            self._slot_idx = slot_idx
+            cred = slot_creds[slot_idx]
+            self.email = cred["email"]
+            self.password = cred["password"]
+            self.access = cred["access"]
+            self.refresh = cred["refresh"]
+            self.scan_id = cred["scan_id"]
+            self._reps_remaining = plan.reps_per_user
+            spawned_count += 1
+            if spawned_count >= user_count:
+                all_spawned.set()
 
         @property
         def _hdr(self) -> dict[str, str]:
             return {"Authorization": f"Bearer {self.access}"} if self.access else {}
 
+        def _sync_slot_creds(self) -> None:
+            if self._slot_idx is not None:
+                slot_creds[self._slot_idx] = {
+                    "email": self.email,
+                    "password": self.password,
+                    "access": self.access,
+                    "refresh": self.refresh,
+                    "scan_id": self.scan_id,
+                }
+
         def _exec_op(self, c: TestCaseRecord) -> None:
             meta = c.extra
             mode = meta.get("mode")
             cid = c.id
+            exp = int(meta.get("expect_status", 200))
 
             if mode == "locust_op":
                 op = meta["op"]
                 if op in ("health", "recovery_probe"):
                     with self.client.get("/health", catch_response=True, name=cid) as r:
-                        if r.status_code != 200 or r.json().get("database") != "healthy":
-                            r.failure(f"HTTP {r.status_code}")
+                        if r.status_code == exp and _safe_json(r).get("database") == "healthy":
+                            r.success()
+                        else:
+                            r.failure(f"Expected {exp} healthy DB, got HTTP {r.status_code}")
                 elif op == "quality_criteria":
-                    self.client.get("/api/v1/analysis/quality-criteria", name=cid)
+                    with self.client.get("/api/v1/analysis/quality-criteria", catch_response=True, name=cid) as r:
+                        if r.status_code == exp and "allowed_formats" in _safe_json(r):
+                            r.success()
+                        else:
+                            r.failure(f"Expected {exp}, got {r.status_code}")
                 elif op == "auth_me":
-                    self.client.get("/api/v1/auth/me", headers=self._hdr, name=cid)
+                    with self.client.get("/api/v1/auth/me", headers=self._hdr, catch_response=True, name=cid) as r:
+                        if r.status_code == exp:
+                            r.success()
+                        else:
+                            r.failure(f"Expected {exp}, got {r.status_code}")
                 elif op == "profile_get":
-                    self.client.get("/api/v1/profile/me", headers=self._hdr, name=cid)
+                    with self.client.get("/api/v1/profile/me", headers=self._hdr, catch_response=True, name=cid) as r:
+                        if r.status_code == exp:
+                            r.success()
+                        else:
+                            r.failure(f"Expected {exp}, got {r.status_code}")
                 elif op == "profile_put":
-                    self.client.put("/api/v1/profile/me", headers=self._hdr, json={"skin_type": "Oily"}, name=cid)
+                    with self.client.put("/api/v1/profile/me", headers=self._hdr, json={"skin_type": "Oily"}, catch_response=True, name=cid) as r:
+                        if r.status_code == exp and _safe_json(r).get("skin_type") == "Oily":
+                            r.success()
+                        else:
+                            r.failure(f"Expected {exp} with skin_type=Oily, got {r.status_code}")
                 elif op in ("auth_login", "login_bcrypt"):
-                    self.client.post("/api/v1/auth/login", json={"email": self.email, "password": self.password}, name=cid)
+                    with self.client.post("/api/v1/auth/login", json={"email": self.email, "password": self.password}, catch_response=True, name=cid) as r:
+                        if r.status_code == exp and "access_token" in _safe_json(r):
+                            r.success()
+                        else:
+                            r.failure(f"Expected {exp} with token, got {r.status_code}")
                 elif op == "auth_token":
-                    self.client.post("/api/v1/auth/token", data={"username": self.email, "password": self.password}, name=cid)
+                    with self.client.post("/api/v1/auth/token", data={"username": self.email, "password": self.password}, catch_response=True, name=cid) as r:
+                        if r.status_code == exp and "access_token" in _safe_json(r):
+                            r.success()
+                        else:
+                            r.failure(f"Expected {exp} with token, got {r.status_code}")
                 elif op in ("auth_refresh", "refresh_rotate"):
-                    r = self.client.post("/api/v1/auth/refresh", json={"refresh_token": self.refresh}, name=cid)
-                    if r.status_code == 200:
-                        b = r.json()
-                        self.access = b["access_token"]
-                        self.refresh = b["refresh_token"]
+                    with self.client.post("/api/v1/auth/refresh", json={"refresh_token": self.refresh}, catch_response=True, name=cid) as r:
+                        b = _safe_json(r)
+                        if r.status_code == exp and "access_token" in b and "refresh_token" in b:
+                            self.access = b["access_token"]
+                            self.refresh = b["refresh_token"]
+                            r.success()
+                        else:
+                            r.failure(f"Expected {exp} with rotated tokens, got {r.status_code}")
                 elif op == "analysis_latest":
-                    self.client.get("/api/v1/analysis/latest", headers=self._hdr, name=cid)
+                    with self.client.get("/api/v1/analysis/latest", headers=self._hdr, catch_response=True, name=cid) as r:
+                        if r.status_code == exp and "id" in _safe_json(r):
+                            r.success()
+                        else:
+                            r.failure(f"Expected {exp} analysis payload, got {r.status_code}")
                 elif op == "analysis_history":
-                    self.client.get("/api/v1/analysis/history?offset=0&limit=10", headers=self._hdr, name=cid)
+                    with self.client.get("/api/v1/analysis/history?offset=0&limit=10", headers=self._hdr, catch_response=True, name=cid) as r:
+                        if r.status_code == exp and isinstance(_safe_json(r).get("items"), list):
+                            r.success()
+                        else:
+                            r.failure(f"Expected {exp} history payload, got {r.status_code}")
                 elif op == "scan_detail":
-                    if self.scan_id:
-                        self.client.get(f"/api/v1/analysis/{self.scan_id}", headers=self._hdr, name=cid)
+                    target_id = self.scan_id or "missing-seeded-scan-id"
+                    with self.client.get(f"/api/v1/analysis/{target_id}", headers=self._hdr, catch_response=True, name=cid) as r:
+                        if self.scan_id and r.status_code == exp and _safe_json(r).get("id") == self.scan_id:
+                            r.success()
+                        else:
+                            r.failure(f"Expected {exp} for scan_id={self.scan_id}, got {r.status_code}")
                 elif op == "image_stream":
-                    if self.scan_id:
-                        self.client.get(f"/api/v1/analysis/{self.scan_id}/image", headers=self._hdr, name=cid)
+                    target_id = self.scan_id or "missing-seeded-scan-id"
+                    with self.client.get(f"/api/v1/analysis/{target_id}/image", headers=self._hdr, catch_response=True, name=cid) as r:
+                        ct = r.headers.get("content-type", "")
+                        if self.scan_id and r.status_code == exp and len(r.content) > 0 and ct.startswith("image/"):
+                            r.success()
+                        else:
+                            r.failure(f"Expected {exp} image bytes for scan_id={self.scan_id}, got {r.status_code}")
                 elif op == "register_unique":
-                    self.client.post(
+                    with self.client.post(
                         "/api/v1/auth/register",
                         json={"email": f"u.{uuid.uuid4().hex[:10]}@example.com", "password": self.password, "full_name": "Load Unique"},
+                        catch_response=True,
                         name=cid,
-                    )
+                    ) as r:
+                        if r.status_code == exp and "id" in _safe_json(r):
+                            r.success()
+                        else:
+                            r.failure(f"Expected {exp}, got {r.status_code}")
                 elif op == "change_pw_rotate":
                     next_pw = f"LoadRot_{uuid.uuid4().hex[:8]}!"
-                    r = self.client.post(
+                    with self.client.post(
                         "/api/v1/auth/change-password",
                         headers=self._hdr,
                         json={"current_password": self.password, "new_password": next_pw},
+                        catch_response=True,
                         name=cid,
-                    )
-                    if r.status_code == 200:
-                        self.password = next_pw
-                        b = r.json()
-                        self.access = b["access_token"]
-                        self.refresh = b["refresh_token"]
+                    ) as r:
+                        b = _safe_json(r)
+                        if r.status_code == exp and "access_token" in b and "refresh_token" in b:
+                            self.password = next_pw
+                            self.access = b["access_token"]
+                            self.refresh = b["refresh_token"]
+                            r.success()
+                        else:
+                            r.failure(f"Expected {exp} with rotated tokens, got {r.status_code}")
                 elif op == "profile_boundary":
                     text_val = ("IngredientX, " * 80)[: meta["allergies_len"]]
-                    self.client.put("/api/v1/profile/me", headers=self._hdr, json={"allergies": text_val}, name=cid)
+                    with self.client.put(
+                        "/api/v1/profile/me",
+                        headers=self._hdr,
+                        json={"allergies": text_val},
+                        catch_response=True,
+                        name=cid,
+                    ) as r:
+                        persisted = _safe_json(r).get("allergies") if r.status_code == 200 else None
+                        if r.status_code == exp and persisted is not None and len(persisted) == len(text_val.strip()):
+                            r.success()
+                        else:
+                            r.failure(f"Expected {exp} with len={len(text_val.strip())}, got {r.status_code}")
                 elif op == "cors_preflight":
-                    self.client.options(
+                    with self.client.options(
                         "/api/v1/auth/login",
                         headers={
                             "Origin": meta["origin"],
                             "Access-Control-Request-Method": "POST",
                             "Access-Control-Request-Headers": "content-type",
                         },
+                        catch_response=True,
                         name=cid,
-                    )
+                    ) as r:
+                        if r.status_code == exp and "access-control-allow-origin" in {k.lower() for k in r.headers.keys()}:
+                            r.success()
+                        else:
+                            r.failure(f"Expected {exp} CORS preflight, got {r.status_code}")
                 elif op in ("bad_jwt_me", "bad_email_register", "wrong_pw_login", "bad_scan_id", "bad_mime_scan", "empty_body_login"):
-                    exp = meta["expect_status"]
                     if op == "bad_jwt_me":
                         cm = self.client.get("/api/v1/auth/me", headers={"Authorization": "Bearer invalid.jwt.token"}, catch_response=True, name=cid)
                     elif op == "bad_email_register":
@@ -349,40 +519,115 @@ def _run_locust_wave(base_url: str, user_count: int, items: list[TestCaseRecord]
             elif mode == "locust_journey":
                 j = meta["journey"]
                 if j == "read_heavy":
-                    self.client.get("/health", name=cid)
-                    self.client.get("/api/v1/auth/me", headers=self._hdr, name=cid)
-                    self.client.get("/api/v1/profile/me", headers=self._hdr, name=cid)
-                    self.client.get("/api/v1/analysis/latest", headers=self._hdr, name=cid)
-                    self.client.get("/api/v1/analysis/history?offset=0&limit=10", headers=self._hdr, name=cid)
+                    for ep in ("/health", "/api/v1/auth/me", "/api/v1/profile/me", "/api/v1/analysis/latest", "/api/v1/analysis/history?offset=0&limit=10"):
+                        hdrs = {} if ep == "/health" else self._hdr
+                        with self.client.get(ep, headers=hdrs, catch_response=True, name=cid) as r:
+                            if r.status_code == 200:
+                                r.success()
+                            else:
+                                r.failure(f"{ep} HTTP {r.status_code}")
                 elif j == "auth_lifecycle":
                     em = f"jrn.{uuid.uuid4().hex[:10]}@example.com"
-                    self.client.post("/api/v1/auth/register", json={"email": em, "password": self.password, "full_name": "Journey User"}, name=cid)
-                    lg = self.client.post("/api/v1/auth/login", json={"email": em, "password": self.password}, name=cid)
-                    if lg.status_code == 200:
-                        tk = lg.json()
+                    with self.client.post("/api/v1/auth/register", json={"email": em, "password": self.password, "full_name": "Journey User"}, catch_response=True, name=cid) as reg_r:
+                        if reg_r.status_code == 201:
+                            reg_r.success()
+                        else:
+                            reg_r.failure(f"register HTTP {reg_r.status_code}")
+                    with self.client.post("/api/v1/auth/login", json={"email": em, "password": self.password}, catch_response=True, name=cid) as lg:
+                        lg_body = _safe_json(lg)
+                        if lg.status_code == 200 and "access_token" in lg_body and "refresh_token" in lg_body:
+                            lg.success()
+                            tk = lg_body
+                        else:
+                            lg.failure(f"login HTTP {lg.status_code}")
+                            tk = None
+                    if tk:
                         hdr = {"Authorization": f"Bearer {tk['access_token']}"}
-                        self.client.get("/api/v1/auth/me", headers=hdr, name=cid)
-                        rf = self.client.post("/api/v1/auth/refresh", json={"refresh_token": tk["refresh_token"]}, name=cid)
-                        if rf.status_code == 200:
-                            tk2 = rf.json()
-                            self.client.post("/api/v1/auth/logout", headers={"Authorization": f"Bearer {tk2['access_token']}"}, json={"refresh_token": tk2["refresh_token"]}, name=cid)
+                        with self.client.get("/api/v1/auth/me", headers=hdr, catch_response=True, name=cid) as me_r:
+                            if me_r.status_code == 200:
+                                me_r.success()
+                            else:
+                                me_r.failure(f"me HTTP {me_r.status_code}")
+                        with self.client.post("/api/v1/auth/refresh", json={"refresh_token": tk["refresh_token"]}, catch_response=True, name=cid) as rf:
+                            rf_body = _safe_json(rf)
+                            if rf.status_code == 200 and "access_token" in rf_body and "refresh_token" in rf_body:
+                                rf.success()
+                                tk2 = rf_body
+                            else:
+                                rf.failure(f"refresh HTTP {rf.status_code}")
+                                tk2 = None
+                        if tk2:
+                            with self.client.post(
+                                "/api/v1/auth/logout",
+                                headers={"Authorization": f"Bearer {tk2['access_token']}"},
+                                json={"refresh_token": tk2["refresh_token"]},
+                                catch_response=True,
+                                name=cid,
+                            ) as lo:
+                                if lo.status_code == 200:
+                                    lo.success()
+                                else:
+                                    lo.failure(f"logout HTTP {lo.status_code}")
                 elif j == "history_drill":
-                    self.client.get("/api/v1/analysis/history?offset=0&limit=5", headers=self._hdr, name=cid)
-                    if self.scan_id:
-                        self.client.get(f"/api/v1/analysis/{self.scan_id}", headers=self._hdr, name=cid)
-                        self.client.get(f"/api/v1/analysis/{self.scan_id}/image", headers=self._hdr, name=cid)
+                    with self.client.get("/api/v1/analysis/history?offset=0&limit=5", headers=self._hdr, catch_response=True, name=cid) as r:
+                        if r.status_code == 200 and isinstance(_safe_json(r).get("items"), list):
+                            r.success()
+                        else:
+                            r.failure(f"history HTTP {r.status_code}")
+                    target_id = self.scan_id or "missing-seeded-scan-id"
+                    with self.client.get(f"/api/v1/analysis/{target_id}", headers=self._hdr, catch_response=True, name=cid) as r:
+                        if self.scan_id and r.status_code == 200 and _safe_json(r).get("id") == self.scan_id:
+                            r.success()
+                        else:
+                            r.failure(f"detail HTTP {r.status_code}")
+                    with self.client.get(f"/api/v1/analysis/{target_id}/image", headers=self._hdr, catch_response=True, name=cid) as r:
+                        ct = r.headers.get("content-type", "")
+                        if self.scan_id and r.status_code == 200 and len(r.content) > 0 and ct.startswith("image/"):
+                            r.success()
+                        else:
+                            r.failure(f"image HTTP {r.status_code} (ct={ct})")
                 elif j == "scan_e2e":
-                    self.client.get("/api/v1/analysis/quality-criteria", name=cid)
-                    self.client.post("/api/v1/analysis/scan", headers=self._hdr, files={"file": ("e2e.jpg", _IMG_CACHE["face_300"], "image/jpeg")}, name=cid)
-                    self.client.get("/api/v1/analysis/latest", headers=self._hdr, name=cid)
+                    with self.client.get("/api/v1/analysis/quality-criteria", catch_response=True, name=cid) as r:
+                        if r.status_code == 200 and "allowed_formats" in _safe_json(r):
+                            r.success()
+                        else:
+                            r.failure(f"criteria HTTP {r.status_code}")
+                    created_scan_id = None
+                    with self.client.post("/api/v1/analysis/scan", headers=self._hdr, files={"file": ("e2e.jpg", _IMG_CACHE["face_300"], "image/jpeg")}, catch_response=True, name=cid) as r:
+                        scan_body = _safe_json(r)
+                        if r.status_code == 200 and scan_body.get("id") and scan_body.get("overall_score") is not None:
+                            created_scan_id = scan_body.get("id")
+                            r.success()
+                        else:
+                            r.failure(f"scan HTTP {r.status_code}")
+                    with self.client.get("/api/v1/analysis/latest", headers=self._hdr, catch_response=True, name=cid) as r:
+                        latest_body = _safe_json(r)
+                        if r.status_code == 200 and latest_body.get("id") and (created_scan_id is None or latest_body.get("id") == created_scan_id):
+                            r.success()
+                        else:
+                            r.failure(f"latest HTTP {r.status_code}")
+                    with self.client.get("/api/v1/analysis/history?offset=0&limit=10", headers=self._hdr, catch_response=True, name=cid) as r:
+                        hist_body = _safe_json(r)
+                        if r.status_code == 200 and isinstance(hist_body.get("items"), list) and int(hist_body.get("total", 0)) >= 1:
+                            r.success()
+                        else:
+                            r.failure(f"history HTTP {r.status_code}")
                 else:  # multi_client
-                    self.client.options("/api/v1/analysis/history", headers={"Origin": "http://localhost:8080", "Access-Control-Request-Method": "GET"}, name=cid)
-                    self.client.get("/api/v1/analysis/history", headers={"Authorization": f"Bearer {self.access}", "User-Agent": "SkinGlow-Android-Dev/1.0"}, name=cid)
+                    with self.client.options("/api/v1/analysis/history", headers={"Origin": "http://localhost:8080", "Access-Control-Request-Method": "GET"}, catch_response=True, name=cid) as r:
+                        if r.status_code == 200:
+                            r.success()
+                        else:
+                            r.failure(f"OPTIONS HTTP {r.status_code}")
+                    with self.client.get("/api/v1/analysis/history", headers={"Authorization": f"Bearer {self.access}", "User-Agent": "SkinGlow-Android-Dev/1.0"}, catch_response=True, name=cid) as r:
+                        if r.status_code == 200 and isinstance(_safe_json(r).get("items"), list):
+                            r.success()
+                        else:
+                            r.failure(f"history HTTP {r.status_code}")
 
             elif mode == "locust_image":
                 img_key = meta["image_key"]
-                exp = meta["expect_status"]
-                endpoint = "/api/v1/analysis/upload" if img_key == "upload_validate_512" else "/api/v1/analysis/scan"
+                is_upload_only = img_key == "upload_validate_512"
+                endpoint = "/api/v1/analysis/upload" if is_upload_only else "/api/v1/analysis/scan"
                 ext = "png" if "png" in img_key else "jpg"
                 mime = "image/png" if ext == "png" else "image/jpeg"
                 payload = _IMG_CACHE[img_key]
@@ -393,46 +638,69 @@ def _run_locust_wave(base_url: str, user_count: int, items: list[TestCaseRecord]
                     catch_response=True,
                     name=cid,
                 ) as r:
-                    if r.status_code == exp:
-                        r.success()
-                    else:
+                    body = _safe_json(r)
+                    if r.status_code != exp:
                         r.failure(f"Expected {exp}, got {r.status_code} ({r.text[:100]})")
+                    elif exp == 200 and is_upload_only:
+                        if body.get("status") == "success" and body.get("image_id") and isinstance(body.get("quality_report"), dict):
+                            r.success()
+                        else:
+                            r.failure(f"Upload response missing expected fields: {list(body.keys())}")
+                    elif exp == 200:
+                        if body.get("id") and body.get("overall_score") is not None and body.get("quality_status") == "PASSED":
+                            r.success()
+                        else:
+                            r.failure(f"Scan response missing expected fields: {list(body.keys())}")
+                    else:
+                        detail = body.get("detail")
+                        if isinstance(detail, dict) and detail.get("error_code"):
+                            r.success()
+                        else:
+                            r.failure(f"Rejection missing detail.error_code: {body}")
 
             elif mode == "locust_history_page":
                 off = meta["offset"]
                 lim = meta["limit"]
                 with self.client.get(f"/api/v1/analysis/history?offset={off}&limit={lim}", headers=self._hdr, catch_response=True, name=cid) as r:
-                    if r.status_code == 200 and len(r.json().get("items", [])) <= lim:
+                    body = _safe_json(r) if r.status_code == 200 else {}
+                    if r.status_code == 200 and len(body.get("items", [])) <= lim and "total" in body:
                         r.success()
                     else:
                         r.failure(f"HTTP {r.status_code}")
 
         @task
-        def run_next_from_queue(self) -> None:
-            try:
-                wi = q.get_nowait()
-            except queue.Empty:
+        def run_case_task(self) -> None:
+            nonlocal completed_users
+            if plan.use_sync_barrier:
+                spawn_wait_s = max(10.0, (user_count / float(plan.spawn_rate)) + 10.0)
+                if not all_spawned.wait(timeout=spawn_wait_s):
+                    all_spawned.set()
+            if self._reps_remaining <= 0:
                 gevent.sleep(0.05)
                 return
             try:
-                self._exec_op(wi.case)
+                self._exec_op(case)
             finally:
-                q.task_done()
+                self._reps_remaining -= 1
+                self._sync_slot_creds()
+                if self._reps_remaining <= 0:
+                    completed_users += 1
+                    if completed_users >= user_count:
+                        all_done.set()
 
-    env = Environment(user_classes=[WaveUser])
+    env = Environment(user_classes=[IsolatedCaseUser])
     runner = env.create_local_runner()
-    runner.start(user_count=user_count, spawn_rate=max(1, min(user_count, 10)))
+    try:
+        runner.start(user_count=user_count, spawn_rate=plan.spawn_rate)
+        all_done.wait(timeout=plan.case_timeout_s)
+    finally:
+        try:
+            runner.quit()
+        finally:
+            for i in range(user_count):
+                seed_pool[i] = dict(slot_creds[i])
 
-    deadline = time.monotonic() + 180.0
-    while (not q.empty() or q.unfinished_tasks > 0) and time.monotonic() < deadline:
-        gevent.sleep(0.1)
-    runner.quit()
-
-    out: dict[str, tuple[int, int, float, float, float]] = {}
-    for c in items:
-        out[c.id] = _aggregate_stats(env, c.id)
-    # Sync mutated credentials back into pool when possible
-    return out
+    return plan, _aggregate_stats(env, case.id)
 
 
 def execute_all_load_cases() -> list[TestCaseRecord]:
@@ -457,12 +725,30 @@ def execute_all_load_cases() -> list[TestCaseRecord]:
     env_vars["DATABASE_URL"] = f"sqlite+aiosqlite:///{db_file.as_posix()}"
     env_vars["STORAGE_DIR"] = str(storage_dir)
     env_vars["UPLOAD_DIR"] = str(upload_dir)
+    for smtp_var in ("SMTP_HOST", "SMTP_USERNAME", "SMTP_USER", "SMTP_PASSWORD", "SMTP_FROM_EMAIL"):
+        env_vars[smtp_var] = ""
 
+    server_log_file = open(temp_root / "uvicorn_server.log", "w+", encoding="utf-8")
+    server_cmd = [
+        str(backend_py),
+        "-m",
+        "uvicorn",
+        "app.main:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--log-level",
+        "warning",
+        "--no-access-log",
+    ]
+    if _python_has_modules(backend_py, ("httptools",)):
+        server_cmd.extend(["--http", "httptools"])
     server_proc = subprocess.Popen(
-        [str(backend_py), "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", str(port), "--log-level", "warning"],
+        server_cmd,
         cwd=str(BACKEND_DIR),
         env=env_vars,
-        stdout=subprocess.PIPE,
+        stdout=server_log_file,
         stderr=subprocess.STDOUT,
         text=True,
     )
@@ -472,6 +758,13 @@ def execute_all_load_cases() -> list[TestCaseRecord]:
         print(f"[LOAD] Isolated FastAPI server ready at {base_url}", flush=True)
 
         # 1. Verify official Locust CLI headless run against qa_testing/load/locustfile.py
+        cli_fixtures = temp_root / "cli_fixtures"
+        cli_fixtures.mkdir(parents=True, exist_ok=True)
+        (cli_fixtures / "face.jpg").write_bytes(_IMG_CACHE["face_300"])
+        (cli_fixtures / "checker.jpg").write_bytes(_IMG_CACHE["nonface_reject"])
+        cli_env = os.environ.copy()
+        cli_env["SKINGLOW_LOCUST_FIXTURES_DIR"] = str(cli_fixtures)
+
         cli_csv = temp_root / "cli_stats"
         cli_res = subprocess.run(
             [
@@ -492,6 +785,7 @@ def execute_all_load_cases() -> list[TestCaseRecord]:
                 str(cli_csv),
             ],
             cwd=str(REPO_ROOT),
+            env=cli_env,
             capture_output=True,
             text=True,
             timeout=30,
@@ -505,43 +799,48 @@ def execute_all_load_cases() -> list[TestCaseRecord]:
         monkey.patch_socket()
         monkey.patch_select()
 
-        # 2. Partition all 300 cases into bounded concurrent Locust waves grouped by concurrency
-        waves: dict[int, list[TestCaseRecord]] = {}
-        for c in cases:
-            u = int(c.extra.get("users", 5))
-            effective_u = min(u, 12)
-            waves.setdefault(effective_u, []).append(c)
+        # 2. Seed max_users distinct workers (supporting up to 25 concurrent users without sharing credentials)
+        max_users = max(int(c.extra.get("users", 1)) for c in cases)
+        seed_pool = _seed_worker_pool(base_url, max_users, "LocustPass123!")
+        print(f"[LOAD] Seeded {len(seed_pool)} isolated worker users cleanly", flush=True)
 
-        seed_pool = _seed_worker_pool(base_url, 12, "LocustPass123!")
-        print(f"[LOAD] Seeded {len(seed_pool)} worker users cleanly", flush=True)
-
-        all_metrics: dict[str, tuple[int, int, float, float, float]] = {}
-        for u_count in sorted(waves.keys()):
-            wave_items = waves[u_count]
-            print(f"[LOAD] Running Locust wave users={u_count} ({len(wave_items)} cases)...", flush=True)
-            # Re-seed pool copy only if auth-rotating cases changed passwords/refresh tokens
-            wave_pool = _seed_worker_pool(base_url, u_count, "LocustPass123!") if any(
-                x.extra.get("op") in ("change_pw_rotate", "auth_refresh", "refresh_rotate", "auth_login", "login_bcrypt", "auth_token")
-                for x in wave_items
-            ) else seed_pool
-            wave_stats = _run_locust_wave(base_url, u_count, wave_items, wave_pool)
-            all_metrics.update(wave_stats)
-
-        for c in cases:
-            reqs, fails, avg_ms, p95_ms, rps = all_metrics.get(c.id, (0, 0, 0.0, 0.0, 0.0))
+        # 3. Execute every LOAD case in its own isolated Locust Environment at its exact users & spawn_rate
+        for idx, c in enumerate(cases, start=1):
+            plan, (reqs, fails, avg_ms, p95_ms, rps) = _run_case_isolated(base_url, c, seed_pool)
             sla_ms = float(c.extra.get("sla_ms", 1000))
+            if idx % 25 == 0 or plan.user_count >= 15:
+                print(
+                    f"[LOAD] {c.id} u={plan.user_count} r={plan.spawn_rate}/s "
+                    f"reqs={reqs} fails={fails} avg={avg_ms:.1f}ms p95={p95_ms:.1f}ms (SLA<={sla_ms:.0f}ms)",
+                    flush=True,
+                )
             if reqs == 0:
                 c.status = "BLOCKED"
-                c.actual_result = "Zero Locust samples recorded for task."
+                c.actual_result = f"Zero Locust samples recorded (users={plan.user_count}, spawn_rate={plan.spawn_rate}/s)."
             elif fails > 0:
                 c.status = "FAILED"
-                c.actual_result = f"reqs={reqs}, failures={fails}, avg={avg_ms:.1f}ms, p95={p95_ms:.1f}ms (SLA<={sla_ms:.0f}ms)"
+                c.actual_result = (
+                    f"users={plan.user_count}, spawn_rate={plan.spawn_rate}/s, reqs={reqs}, "
+                    f"failures={fails}, avg={avg_ms:.1f}ms, p95={p95_ms:.1f}ms (SLA<={sla_ms:.0f}ms)"
+                )
+            elif reqs < plan.planned_requests:
+                c.status = "FAILED"
+                c.actual_result = (
+                    f"Incomplete sample count: reqs={reqs} < planned={plan.planned_requests}, "
+                    f"users={plan.user_count}, spawn_rate={plan.spawn_rate}/s, fails={fails}, p95={p95_ms:.1f}ms"
+                )
             elif p95_ms > sla_ms:
                 c.status = "FAILED"
-                c.actual_result = f"p95 {p95_ms:.1f}ms exceeded SLA {sla_ms:.0f}ms (reqs={reqs}, avg={avg_ms:.1f}ms, rps={rps:.1f})"
+                c.actual_result = (
+                    f"p95 {p95_ms:.1f}ms exceeded SLA {sla_ms:.0f}ms "
+                    f"(users={plan.user_count}, spawn_rate={plan.spawn_rate}/s, reqs={reqs}, avg={avg_ms:.1f}ms, rps={rps:.1f})"
+                )
             else:
                 c.status = "PASSED"
-                c.actual_result = f"reqs={reqs}, fails=0, avg={avg_ms:.1f}ms, p95={p95_ms:.1f}ms (<= {sla_ms:.0f}ms)"
+                c.actual_result = (
+                    f"users={plan.user_count}, spawn_rate={plan.spawn_rate}/s, reqs={reqs}, "
+                    f"fails=0, avg={avg_ms:.1f}ms, p95={p95_ms:.1f}ms (<= {sla_ms:.0f}ms)"
+                )
 
     finally:
         server_proc.terminate()
@@ -549,10 +848,12 @@ def execute_all_load_cases() -> list[TestCaseRecord]:
             server_proc.wait(timeout=5)
         except Exception:
             server_proc.kill()
+        server_log_file.close()
         shutil.rmtree(temp_root, ignore_errors=True)
 
     notes = (
-        f"Executed Locust CLI baseline plus programmatic Locust Environment concurrency waves across all 300 LOAD cases "
+        f"Executed Locust CLI baseline plus isolated per-case Locust Environment workloads across all 300 LOAD cases "
+        f"(1 to {max_users} concurrent users per scenario with dedicated non-overlapping worker credentials and seeded scan IDs) "
         f"against an ephemeral local FastAPI + isolated SQLite instance (0 interference with skinglow_dev.db). "
         f"Exact per-case avg/p95 latency and failure counts are reported directly from Locust stats."
     )
@@ -567,5 +868,7 @@ def execute_all_load_cases() -> list[TestCaseRecord]:
 
 
 if __name__ == "__main__":
-    execute_all_load_cases()
-    print(summarize_xlsx_report(REPORT_PATH))
+    results = execute_all_load_cases()
+    print(summarize_xlsx_report(REPORT_PATH), flush=True)
+    if any(c.status in ("FAILED", "BLOCKED") for c in results):
+        raise SystemExit(1)

@@ -7,6 +7,8 @@ on:
     paths:
       - 'backend/**'
       - 'qa_testing/load/**'
+      - 'qa_testing/common/catalog_load.py'
+      - '.github/workflows/load-tests.yml'
 
 jobs:
   locust-load-suite:
@@ -25,10 +27,11 @@ jobs:
           .venv/bin/python -m pip install locust
       - name: Verify backend Python environment
         run: |
-          if ! backend/venv/bin/python -c "import fastapi, uvicorn, cv2, PIL; print('Backend dependencies OK')"; then
-            echo "ERROR: Required backend modules (fastapi, uvicorn, cv2, PIL) failed to import in backend/venv." >&2
+          if ! backend/venv/bin/python -c "import fastapi, uvicorn, cv2, PIL, aiosqlite; print('Backend dependencies OK')"; then
+            echo "ERROR: Required backend modules (fastapi, uvicorn, cv2, PIL, aiosqlite) failed to import in backend/venv." >&2
             exit 1
           fi
+          .venv/bin/python -c "import locust, gevent, requests, sys; sys.path.insert(0, '.'); from qa_testing.load.run_load_tests import resolve_backend_python; print('Load OK; backend:', resolve_backend_python())"
       - name: Run Locust 300-case benchmark
         run: |
           .venv/bin/python qa_testing/load/run_load_tests.py
