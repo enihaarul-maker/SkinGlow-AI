@@ -2,6 +2,14 @@ name: Selenium Web Automation (Chrome)
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'skinanalysis/lib/**'
+      - 'skinanalysis/web/**'
+      - 'backend/**'
+      - 'qa_testing/web_selenium/**'
+      - '.github/workflows/selenium-web-tests.yml'
   pull_request:
     paths:
       - 'skinanalysis/lib/**'
@@ -13,6 +21,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Ensure Google Chrome is available
+        run: |
+          if ! command -v google-chrome >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y wget gnupg
+            wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | sudo gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
+            echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list
+            sudo apt-get update
+            sudo apt-get install -y google-chrome-stable
+          fi
+          google-chrome --version
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.44.0'
@@ -28,9 +47,15 @@ jobs:
       - name: Install backend & Selenium dependencies
         run: |
           python -m venv backend/venv
-          backend/venv/bin/pip install -r backend/requirements.txt opencv-python-headless pillow numpy email-validator
+          backend/venv/bin/python -m pip install --upgrade pip
+          backend/venv/bin/python -m pip install -r backend/requirements.txt opencv-python-headless pillow numpy email-validator
           python -m venv .venv
-          .venv/bin/pip install selenium
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install selenium
+      - name: Verify Selenium & backend environments
+        run: |
+          backend/venv/bin/python -c "import fastapi, uvicorn, cv2, PIL, httpx, aiosqlite; print('Backend OK')"
+          .venv/bin/python -c "import selenium, sys; sys.path.insert(0, '.'); from qa_testing.web_selenium.test_web_selenium import resolve_backend_python; p = resolve_backend_python(); print('Selenium', selenium.__version__, '| resolved backend:', p)"
       - name: Execute Selenium Chrome suite
         run: .venv/bin/python qa_testing/web_selenium/run_web_selenium_tests.py
       - name: Upload Selenium Excel Report
