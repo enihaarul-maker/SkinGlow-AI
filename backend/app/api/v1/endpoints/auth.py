@@ -20,11 +20,11 @@ from app.core.security import (
     decode_token,
     ensure_utc,
     generate_reset_token_pair,
-    get_password_hash,
+    get_password_hash_async,
     hash_token_identifier,
-    verify_password,
+    verify_password_async,
 )
-from app.models.user import PasswordResetToken, User, UserSession
+from app.models.user import PasswordResetToken, Profile, User, UserSession
 from app.schemas.auth import (
     ChangePasswordRequest,
     ChangePasswordResponse,
@@ -147,8 +147,8 @@ async def register(
             detail="An account with this email address already exists.",
         )
 
-    # Hash password securely with bcrypt
-    hashed = get_password_hash(data.password)
+    # Hash password securely with bcrypt outside the event loop
+    hashed = await get_password_hash_async(data.password)
 
     user = User(
         email=email_clean,
@@ -185,8 +185,12 @@ async def login(
 
     result = await db.execute(select(User).where(User.email == email_clean))
     user = result.scalar_one_or_none()
+    hashed_password = user.hashed_password if user else None
+    # Release the read-only DB transaction/connection before CPU-bound bcrypt.
+    await db.commit()
 
-    if not user or not verify_password(data.password, user.hashed_password):
+    password_ok = await verify_password_async(data.password, hashed_password) if hashed_password else False
+    if not user or not password_ok:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password.",
@@ -219,8 +223,12 @@ async def login_for_swagger(
 
     result = await db.execute(select(User).where(User.email == email_clean))
     user = result.scalar_one_or_none()
+    hashed_password = user.hashed_password if user else None
+    # Release the read-only DB transaction/connection before CPU-bound bcrypt.
+    await db.commit()
 
-    if not user or not verify_password(form_data.password, user.hashed_password):
+    password_ok = await verify_password_async(form_data.password, hashed_password) if hashed_password else False
+    if not user or not password_ok:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password.",
@@ -528,7 +536,12 @@ async def reset_password(
     )
     reset_record = res.scalar_one_or_none()
 
-    if reset_record is None or not verify_password(secret_part, reset_record.hashed_token):
+    secret_matches = (
+        await verify_password_async(secret_part, reset_record.hashed_token)
+        if reset_record is not None
+        else False
+    )
+    if reset_record is None or not secret_matches:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid or expired password reset token.",
@@ -555,7 +568,7 @@ async def reset_password(
         )
 
     reset_record.used_at = now
-    user.hashed_password = get_password_hash(data.new_password)
+    user.hashed_password = await get_password_hash_async(data.new_password)
     await _revoke_all_user_sessions(user, db, now)
 
     return MessageResponse(
@@ -573,7 +586,7 @@ async def change_password(
     current_user: User = Depends(get_current_active_user),
     db: AsyncSession = Depends(get_db),
 ):
-    if not verify_password(data.current_password, current_user.hashed_password):
+    if not await verify_password_async(data.current_password, current_user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Current password is incorrect.",
@@ -592,7 +605,7 @@ async def change_password(
         )
 
     now = datetime.now(timezone.utc)
-    current_user.hashed_password = get_password_hash(data.new_password)
+    current_user.hashed_password = await get_password_hash_async(data.new_password)
     await _revoke_all_user_sessions(current_user, db, now)
     tokens = await _issue_session_tokens(current_user, db)
 
@@ -612,14 +625,16 @@ async def change_password(
 )
 async def get_me(
     current_user: User = Depends(get_current_active_user),
+    db: AsyncSession = Depends(get_db),
 ):
+    profile_id = await db.scalar(select(Profile.id).where(Profile.user_id == current_user.id))
     return UserResponse(
         id=str(current_user.id),
         email=current_user.email,
         full_name=current_user.full_name,
         is_active=current_user.is_active,
         is_verified=current_user.is_verified,
-        profile_completed=(current_user.profile is not None),
+        profile_completed=(profile_id is not None),
         created_at=current_user.created_at,
     )
 

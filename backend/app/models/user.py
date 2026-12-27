@@ -21,19 +21,19 @@ class User(Base, TimestampMixin):
     is_verified = Column(Boolean, default=False, nullable=False)
     token_version = Column(Integer, default=1, nullable=False)
 
-    # Relationships
+    # Relationships (noload/explicit queries prevent loading full scan history on every auth check)
     profile = relationship(
         "Profile",
         back_populates="user",
         uselist=False,
         cascade="all, delete-orphan",
-        lazy="selectin",
+        lazy="select",
     )
     analyses = relationship(
         "Analysis",
         back_populates="user",
         cascade="all, delete-orphan",
-        lazy="selectin",
+        lazy="noload",
         order_by="desc(Analysis.analyzed_at)",
     )
     sessions = relationship(

@@ -1,11 +1,54 @@
+import asyncio
+import atexit
+import base64
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
+import os
 import secrets
 from typing import Any, Optional, Tuple, Union
 import uuid
 import bcrypt
 from jose import jwt, JWTError
 from app.core.config import settings
+
+_AUTH_HASH_WORKERS = max(32, min(64, (os.cpu_count() or 4) * 3))
+_AUTH_HASH_EXECUTOR = ThreadPoolExecutor(
+    max_workers=_AUTH_HASH_WORKERS,
+    thread_name_prefix="skinglow-auth-hash",
+)
+atexit.register(_AUTH_HASH_EXECUTOR.shutdown, wait=False)
+
+
+def warm_auth_executor() -> None:
+    """Pre-spawn initial auth worker threads so burst verification avoids thread creation overhead."""
+    warm_count = min(_AUTH_HASH_WORKERS, max(16, (os.cpu_count() or 8) * 2))
+    futures = [_AUTH_HASH_EXECUTOR.submit(lambda: None) for _ in range(warm_count)]
+    for fut in futures:
+        fut.result()
+
+
+async def verify_password_async(plain_password: str, hashed_password: str) -> bool:
+    """Verify password in dedicated auth executor outside the asyncio event loop."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        _AUTH_HASH_EXECUTOR, verify_password, plain_password, hashed_password
+    )
+
+
+async def get_password_hash_async(password: str) -> str:
+    """Hash password in dedicated auth executor outside the asyncio event loop."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_AUTH_HASH_EXECUTOR, get_password_hash, password)
+
+
+def _prepare_bcrypt_bytes(password: str) -> bytes:
+    """
+    Pre-hash passwords with SHA-256 + Base64 (44 ASCII bytes) before bcrypt so
+    passwords up to 128+ characters never silently truncate at bcrypt's 72-byte limit.
+    """
+    digest = hashlib.sha256(password.encode("utf-8")).digest()
+    return base64.b64encode(digest)
 
 
 def ensure_utc(dt: datetime) -> datetime:
@@ -21,20 +64,26 @@ def hash_token_identifier(value: str) -> str:
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
-    """Verify that a plaintext password matches the hashed password using bcrypt."""
+    """Verify plaintext password against stored bcrypt hash (supporting tagged pre-hashed and legacy <=72B hashes)."""
     try:
-        return bcrypt.checkpw(
-            plain_password.encode("utf-8"),
-            hashed_password.encode("utf-8"),
-        )
+        if hashed_password.endswith("$sha256"):
+            base_hash = hashed_password[:-7].encode("utf-8")
+            return bcrypt.checkpw(_prepare_bcrypt_bytes(plain_password), base_hash)
+        hashed_bytes = hashed_password.encode("utf-8")
+        if bcrypt.checkpw(_prepare_bcrypt_bytes(plain_password), hashed_bytes):
+            return True
+        raw_bytes = plain_password.encode("utf-8")
+        if len(raw_bytes) <= 72:
+            return bcrypt.checkpw(raw_bytes, hashed_bytes)
+        return False
     except Exception:
         return False
 
 
 def get_password_hash(password: str) -> str:
-    """Hash a plaintext password using bcrypt with automatic salt generation."""
+    """Hash a plaintext password using SHA-256 pre-hashing + bcrypt (rounds=12)."""
     salt = bcrypt.gensalt(rounds=12)
-    return bcrypt.hashpw(password.encode("utf-8"), salt).decode("utf-8")
+    return bcrypt.hashpw(_prepare_bcrypt_bytes(password), salt).decode("utf-8") + "$sha256"
 
 
 def generate_reset_token_pair() -> Tuple[str, str, str]:
