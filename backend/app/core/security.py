@@ -12,7 +12,7 @@ import bcrypt
 from jose import jwt, JWTError
 from app.core.config import settings
 
-_AUTH_HASH_WORKERS = max(32, min(64, (os.cpu_count() or 4) * 3))
+_AUTH_HASH_WORKERS = max(4, min(16, (os.cpu_count() or 2) * 2))
 _AUTH_HASH_EXECUTOR = ThreadPoolExecutor(
     max_workers=_AUTH_HASH_WORKERS,
     thread_name_prefix="skinglow-auth-hash",
@@ -21,8 +21,8 @@ atexit.register(_AUTH_HASH_EXECUTOR.shutdown, wait=False)
 
 
 def warm_auth_executor() -> None:
-    """Pre-spawn initial auth worker threads so burst verification avoids thread creation overhead."""
-    warm_count = min(_AUTH_HASH_WORKERS, max(16, (os.cpu_count() or 8) * 2))
+    """Pre-spawn auth worker threads aligned with the bounded pool size."""
+    warm_count = _AUTH_HASH_WORKERS
     futures = [_AUTH_HASH_EXECUTOR.submit(lambda: None) for _ in range(warm_count)]
     for fut in futures:
         fut.result()
