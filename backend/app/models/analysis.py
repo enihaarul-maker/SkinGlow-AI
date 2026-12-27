@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Index, Integer, String, Text, desc
 from sqlalchemy.orm import relationship
 from app.core.database import Base
 from app.models.base import GUID, TimestampMixin
@@ -55,6 +55,10 @@ class Analysis(Base, TimestampMixin):
         default=lambda: datetime.now(timezone.utc),
         nullable=False,
         index=True,
+    )
+
+    __table_args__ = (
+        Index("ix_analyses_user_id_analyzed_at_desc", user_id, desc(analyzed_at)),
     )
 
     # Relationships

@@ -1,14 +1,18 @@
 import asyncio
+from email.utils import formatdate
+import hashlib
 import json
+import os
+import stat
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import noload, selectinload
+from sqlalchemy.orm import aliased, joinedload, noload, selectinload
 
 from app.api.deps import get_current_active_user
 from app.core.config import settings
@@ -42,6 +46,7 @@ def _build_legacy_explanation_fallback(
     redness_score: float,
     dark_spots_score: float,
     dryness_score: float,
+    legacy_image_metadata: Optional[ImageMetadata] = None,
 ) -> AnalysisExplanation:
     """
     Constructs a truthful partial explanation for older scan records created before
@@ -87,7 +92,7 @@ def _build_legacy_explanation_fallback(
             )
         )
 
-    img_meta = analysis.image_metadata
+    img_meta = legacy_image_metadata if legacy_image_metadata is not None else analysis.image_metadata
     blur_val = float(img_meta.blur_variance) if img_meta is not None else 0.0
     lum_val = float(img_meta.average_luminance) if img_meta is not None else 0.0
     w_px = int(img_meta.width_px) if img_meta is not None else 0
@@ -139,7 +144,11 @@ def _build_legacy_explanation_fallback(
     )
 
 
-def _build_analysis_response(analysis: Analysis) -> AnalysisResponse:
+def _build_analysis_response(
+    analysis: Analysis,
+    legacy_image_metadata: Optional[ImageMetadata] = None,
+    parsed_explanation: Optional[AnalysisExplanation] = None,
+) -> AnalysisResponse:
     """Builds a standardized AnalysisResponse matching both API specs and Flutter AnalysisModel."""
     metrics_map = {m.condition_name: m for m in (analysis.metrics or [])}
     acne_score = metrics_map.get("acne").score if "acne" in metrics_map else 70.0
@@ -171,8 +180,8 @@ def _build_analysis_response(analysis: Analysis) -> AnalysisResponse:
         for r in (analysis.recommendations or [])
     ]
 
-    explanation_obj: Optional[AnalysisExplanation] = None
-    if getattr(analysis, "explanation_record", None) is not None and analysis.explanation_record.explanation_json:
+    explanation_obj: Optional[AnalysisExplanation] = parsed_explanation
+    if explanation_obj is None and getattr(analysis, "explanation_record", None) is not None and analysis.explanation_record.explanation_json:
         try:
             explanation_obj = AnalysisExplanation.model_validate_json(analysis.explanation_record.explanation_json)
         except Exception:
@@ -186,6 +195,7 @@ def _build_analysis_response(analysis: Analysis) -> AnalysisResponse:
             redness_score=redness_score,
             dark_spots_score=dark_spots_score,
             dryness_score=dryness_score,
+            legacy_image_metadata=legacy_image_metadata,
         )
 
     return AnalysisResponse(
@@ -471,6 +481,22 @@ async def analyze_skin_scan(
     return _build_analysis_response(saved_analysis)
 
 
+_HISTORY_COUNT_ALIAS = aliased(Analysis)
+
+
+def _history_metric_subq(condition_name: str):
+    """Correlated index lookup for a single metric score on an analysis row."""
+    return (
+        select(AnalysisMetric.score)
+        .where(
+            AnalysisMetric.analysis_id == Analysis.id,
+            AnalysisMetric.condition_name == condition_name,
+        )
+        .limit(1)
+        .scalar_subquery()
+    )
+
+
 # NOTE: /history and /latest MUST be registered before /{analysis_id} to prevent path conflicts
 @router.get(
     "/history",
@@ -487,8 +513,14 @@ async def get_user_analysis_history(
     Retrieves the authenticated user's analysis history ordered by date.
     Strictly isolates data to the current user.
     """
-    # Fetch scalar history columns plus total matching row count in a single query
-    # so concurrent pagination avoids ORM relationship hydration and a second round-trip.
+    # Fetch paginated rows, the 4 metric scores, and total matching row count in a single
+    # index-backed query so SQLite/PostgreSQL avoid window-function temp B-trees and a second round-trip.
+    total_subq = (
+        select(func.count(_HISTORY_COUNT_ALIAS.id))
+        .where(_HISTORY_COUNT_ALIAS.user_id == current_user.id)
+        .scalar_subquery()
+        .label("_total_count")
+    )
     query = (
         select(
             Analysis.id,
@@ -497,7 +529,11 @@ async def get_user_analysis_history(
             Analysis.overall_score,
             Analysis.quality_status,
             Analysis.confidence_score,
-            func.count(Analysis.id).over().label("_total_count"),
+            func.coalesce(_history_metric_subq("acne"), 70.0).label("acne_score"),
+            func.coalesce(_history_metric_subq("redness"), 70.0).label("redness_score"),
+            func.coalesce(_history_metric_subq("dryness"), 70.0).label("dryness_score"),
+            func.coalesce(_history_metric_subq("dark_spots"), 70.0).label("dark_spots_score"),
+            total_subq,
         )
         .where(Analysis.user_id == current_user.id)
         .order_by(desc(Analysis.analyzed_at))
@@ -508,41 +544,27 @@ async def get_user_analysis_history(
 
     if rows:
         total_count = int(rows[0]._total_count or 0)
-        analysis_ids = [r.id for r in rows]
-        metrics_stmt = select(
-            AnalysisMetric.analysis_id,
-            AnalysisMetric.condition_name,
-            AnalysisMetric.score,
-        ).where(AnalysisMetric.analysis_id.in_(analysis_ids))
-        metrics_by_analysis: dict[uuid.UUID, dict[str, float]] = {}
-        for analysis_id, condition_name, score in (await db.execute(metrics_stmt)).all():
-            bucket = metrics_by_analysis.setdefault(analysis_id, {})
-            bucket[condition_name] = score
+    elif offset > 0:
+        count_stmt = select(func.count(Analysis.id)).where(Analysis.user_id == current_user.id)
+        total_count = int((await db.execute(count_stmt)).scalar() or 0)
     else:
-        metrics_by_analysis = {}
-        if offset > 0:
-            count_stmt = select(func.count(Analysis.id)).where(Analysis.user_id == current_user.id)
-            total_count = int((await db.execute(count_stmt)).scalar() or 0)
-        else:
-            total_count = 0
+        total_count = 0
 
-    items: list[AnalysisHistoryItem] = []
-    for row in rows:
-        metrics_map = metrics_by_analysis.get(row.id, {})
-        items.append(
-            AnalysisHistoryItem(
-                id=str(row.id),
-                image_path=row.image_s3_key,
-                analysis_date=row.analyzed_at.isoformat(),
-                overall_score=row.overall_score,
-                acne_score=metrics_map.get("acne", 70.0),
-                redness_score=metrics_map.get("redness", 70.0),
-                dryness_score=metrics_map.get("dryness", 70.0),
-                dark_spots_score=metrics_map.get("dark_spots", 70.0),
-                quality_status=row.quality_status,
-                confidence_score=row.confidence_score,
-            )
+    items = [
+        AnalysisHistoryItem(
+            id=str(row.id),
+            image_path=row.image_s3_key,
+            analysis_date=row.analyzed_at.isoformat(),
+            overall_score=row.overall_score,
+            acne_score=float(row.acne_score),
+            redness_score=float(row.redness_score),
+            dryness_score=float(row.dryness_score),
+            dark_spots_score=float(row.dark_spots_score),
+            quality_status=row.quality_status,
+            confidence_score=row.confidence_score,
         )
+        for row in rows
+    ]
 
     return AnalysisHistoryResponse(
         items=items,
@@ -582,10 +604,46 @@ async def get_latest_user_analysis(
     return _build_analysis_response(analysis)
 
 
+_INLINE_IMAGE_MAX_BYTES = 2 * 1024 * 1024
+_IMAGE_MEDIA_TYPE_MAP = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
+
+
+def _read_private_image_payload(upload_dir: Path, filename: str):
+    """Resolve and validate private scan storage in one worker call without blocking the event loop."""
+    upload_dir_resolved = upload_dir.resolve()
+    image_path = (upload_dir / filename).resolve()
+    if not image_path.is_relative_to(upload_dir_resolved):
+        return ("invalid", None, None, None)
+    try:
+        st = os.stat(image_path)
+    except OSError:
+        return ("missing", None, None, None)
+    if not stat.S_ISREG(st.st_mode):
+        return ("missing", None, None, None)
+
+    media_type = _IMAGE_MEDIA_TYPE_MAP.get(image_path.suffix.lower(), "application/octet-stream")
+    if st.st_size <= _INLINE_IMAGE_MAX_BYTES:
+        with open(image_path, "rb") as f:
+            data = f.read()
+        etag_base = f"{st.st_mtime}-{st.st_size}"
+        headers = {
+            "content-length": str(len(data)),
+            "last-modified": formatdate(st.st_mtime, usegmt=True),
+            "etag": f'"{hashlib.md5(etag_base.encode(), usedforsecurity=False).hexdigest()}"',
+        }
+        return ("bytes", data, media_type, headers)
+    return ("stream", image_path, media_type, st)
+
+
 @router.get(
     "/{analysis_id}/image",
     summary="Retrieve private facial scan image for authenticated user",
-    response_class=FileResponse,
+    response_class=Response,
 )
 async def get_analysis_image(
     analysis_id: str,
@@ -600,63 +658,49 @@ async def get_analysis_image(
     - Image path is validated against traversal attacks.
     - File existence on disk is verified.
     """
-    query = (
-        select(Analysis)
-        .options(
-            noload(Analysis.metrics),
-            noload(Analysis.recommendations),
-            noload(Analysis.image_metadata),
-            noload(Analysis.explanation_record),
+    row = (
+        await db.execute(
+            select(Analysis.user_id, Analysis.image_s3_key).where(Analysis.id == analysis_id)
         )
-        .where(Analysis.id == analysis_id)
-    )
-    result = await db.execute(query)
-    analysis = result.scalar_one_or_none()
+    ).first()
 
-    if analysis is None:
+    if row is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Analysis record not found.",
         )
 
-    if analysis.user_id != current_user.id:
+    if row.user_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied. You do not own this scan record.",
         )
 
-    filename = Path(analysis.image_s3_key).name
+    filename = Path(row.image_s3_key).name
     if not filename:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Invalid image reference for this analysis.",
         )
 
-    upload_dir_resolved = settings.UPLOAD_DIR.resolve()
-    image_path = (settings.UPLOAD_DIR / filename).resolve()
-
-    if not image_path.is_relative_to(upload_dir_resolved):
+    kind, payload, media_type, extra = await asyncio.to_thread(
+        _read_private_image_payload,
+        settings.UPLOAD_DIR,
+        filename,
+    )
+    if kind == "invalid":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid image path.",
         )
-
-    if not image_path.is_file():
+    if kind == "missing":
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Scan image file not found on server storage.",
         )
-
-    ext = image_path.suffix.lower()
-    media_type_map = {
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".png": "image/png",
-        ".webp": "image/webp",
-    }
-    media_type = media_type_map.get(ext, "application/octet-stream")
-
-    return FileResponse(path=image_path, media_type=media_type)
+    if kind == "bytes":
+        return Response(content=payload, media_type=media_type, headers=extra)
+    return FileResponse(path=payload, media_type=media_type, stat_result=extra)
 
 
 @router.get(
@@ -675,6 +719,12 @@ async def get_analysis_by_id(
     """
     query = (
         select(Analysis)
+        .options(
+            joinedload(Analysis.explanation_record),
+            selectinload(Analysis.metrics),
+            selectinload(Analysis.recommendations),
+            noload(Analysis.image_metadata),
+        )
         .where(Analysis.id == analysis_id, Analysis.user_id == current_user.id)
     )
     result = await db.execute(query)
@@ -686,4 +736,23 @@ async def get_analysis_by_id(
             detail="Analysis record not found.",
         )
 
-    return _build_analysis_response(analysis)
+    parsed_explanation: Optional[AnalysisExplanation] = None
+    expl_rec = analysis.explanation_record
+    if expl_rec is not None and expl_rec.explanation_json:
+        try:
+            parsed_explanation = AnalysisExplanation.model_validate_json(expl_rec.explanation_json)
+        except Exception:
+            parsed_explanation = None
+
+    legacy_image_metadata: Optional[ImageMetadata] = None
+    if parsed_explanation is None:
+        meta_res = await db.execute(
+            select(ImageMetadata).where(ImageMetadata.analysis_id == analysis.id)
+        )
+        legacy_image_metadata = meta_res.scalar_one_or_none()
+
+    return _build_analysis_response(
+        analysis,
+        legacy_image_metadata=legacy_image_metadata,
+        parsed_explanation=parsed_explanation,
+    )
