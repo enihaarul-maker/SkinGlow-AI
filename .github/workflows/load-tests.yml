@@ -8,6 +8,7 @@ on:
       - 'backend/**'
       - 'qa_testing/load/**'
       - 'qa_testing/common/catalog_load.py'
+      - 'qa_testing/common/synthetic_fixtures.py'
       - '.github/workflows/load-tests.yml'
 
 jobs:
@@ -31,6 +32,7 @@ jobs:
             echo "ERROR: Required backend modules (fastapi, uvicorn, cv2, PIL, aiosqlite) failed to import in backend/venv." >&2
             exit 1
           fi
+          backend/venv/bin/python -c "import sys; sys.path.extend(['.', 'backend']); from qa_testing.common.synthetic_fixtures import make_synthetic_face_bytes; from app.services.image_processor import image_processor; r, _, _ = image_processor.validate_and_analyze_quality(make_synthetic_face_bytes(300, 300, 0.60)); print('Synthetic face fixture OK:', r.detector_used, r.face_box)"
           .venv/bin/python -c "import locust, gevent, requests, sys; sys.path.insert(0, '.'); from qa_testing.load.run_load_tests import resolve_backend_python; print('Load OK; backend:', resolve_backend_python())"
       - name: Run Locust 300-case benchmark
         run: |

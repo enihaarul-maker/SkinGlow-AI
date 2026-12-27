@@ -18,8 +18,8 @@ def make_synthetic_face_bytes(
     checkerboard: bool = False,
     img_format: str = "JPEG",
 ) -> bytes:
-    """Create a deterministic synthetic face or negative-control image without real photographs."""
-    img = np.full((height, width, 3), 130, dtype=np.uint8)
+    """Create a deterministic YuNet- and Haar-detectable synthetic face or negative-control image."""
+    img = np.full((height, width, 3), 160, dtype=np.uint8)
 
     if checkerboard:
         for y in range(0, height, 20):
@@ -28,27 +28,53 @@ def make_synthetic_face_bytes(
     else:
         cx, cy = width // 2, height // 2
         radius = max(14, int(min(width, height) * (face_scale / 2.0)))
-        cv2.circle(img, (cx, cy), radius, (140, 160, 215), -1)
-        eye_dx = max(6, int(radius * 0.333))
-        eye_dy = max(5, int(radius * 0.333))
-        eye_r = max(3, int(radius * 0.15))
-        cv2.circle(img, (cx - eye_dx, cy - eye_dy), eye_r, (40, 40, 40), -1)
-        cv2.circle(img, (cx + eye_dx, cy - eye_dy), eye_r, (40, 40, 40), -1)
-        cv2.line(
+        cv2.circle(img, (cx, cy), radius, (152, 170, 215), -1)
+        edx = max(5, int(radius * 0.33))
+        edy = max(4, int(radius * 0.25))
+        er = max(2, int(radius * 0.14))
+        # Eyebrows, bright sclera + dark iris eyes, shaded nose, and mouth
+        cv2.ellipse(
             img,
-            (cx, cy - max(4, int(radius * 0.167))),
-            (cx, cy + max(4, int(radius * 0.167))),
-            (70, 70, 70),
-            max(2, radius // 30),
+            (cx - edx, cy - edy - max(2, int(radius * 0.20))),
+            (max(3, int(radius * 0.22)), max(2, int(radius * 0.045))),
+            -5,
+            0,
+            360,
+            (55, 50, 55),
+            -1,
         )
         cv2.ellipse(
             img,
-            (cx, cy + int(radius * 0.458)),
-            (max(6, int(radius * 0.375)), max(3, int(radius * 0.15))),
+            (cx + edx, cy - edy - max(2, int(radius * 0.20))),
+            (max(3, int(radius * 0.22)), max(2, int(radius * 0.045))),
+            5,
+            0,
+            360,
+            (55, 50, 55),
+            -1,
+        )
+        cv2.circle(img, (cx - edx, cy - edy), er, (245, 245, 245), -1)
+        cv2.circle(img, (cx - edx, cy - edy), max(1, int(er * 0.55)), (35, 35, 35), -1)
+        cv2.circle(img, (cx + edx, cy - edy), er, (245, 245, 245), -1)
+        cv2.circle(img, (cx + edx, cy - edy), max(1, int(er * 0.55)), (35, 35, 35), -1)
+        cv2.ellipse(
+            img,
+            (cx, cy + int(radius * 0.08)),
+            (max(2, int(radius * 0.08)), max(3, int(radius * 0.14))),
+            0,
+            0,
+            360,
+            (120, 130, 175),
+            -1,
+        )
+        cv2.ellipse(
+            img,
+            (cx, cy + int(radius * 0.45)),
+            (max(4, int(radius * 0.33)), max(2, int(radius * 0.13))),
             0,
             0,
             180,
-            (40, 40, 40),
+            (75, 70, 175),
             -1,
         )
 

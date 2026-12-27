@@ -793,6 +793,11 @@ def execute_all_load_cases() -> list[TestCaseRecord]:
         print(f"[LOAD] Locust CLI headless baseline exit={cli_res.returncode}", flush=True)
         if cli_res.stdout:
             print(cli_res.stdout.strip().splitlines()[-12:], flush=True)
+        if cli_res.returncode != 0:
+            raise RuntimeError(
+                f"Locust CLI headless baseline failed with exit={cli_res.returncode}: "
+                f"{(cli_res.stderr or cli_res.stdout)[-500:]}"
+            )
 
         # Now patch sockets via gevent cleanly for programmatic Locust Environment concurrency
         from gevent import monkey
