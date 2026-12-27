@@ -126,80 +126,87 @@ class _CustomButtonState extends State<CustomButton>
         break;
     }
 
-    return GestureDetector(
-      onTapDown: isEnabled ? (_) => _controller.forward() : null,
-      onTapUp: isEnabled
-          ? (_) {
-              _controller.reverse();
-              HapticFeedback.lightImpact();
-            }
-          : null,
-      onTapCancel: isEnabled ? () => _controller.reverse() : null,
-      child: AnimatedBuilder(
-        animation: _scaleAnimation,
-        builder: (context, child) {
-          return Transform.scale(
-            scale: _scaleAnimation.value,
-            child: child,
-          );
-        },
-        child: Container(
-          width: widget.width ?? double.infinity,
-          height: widget.height,
-          decoration: BoxDecoration(
-            gradient: gradient,
-            color: backgroundColor,
-            borderRadius: BorderRadius.circular(radius),
-            border: border,
-            boxShadow: shadows,
-          ),
-          child: Material(
-            color: Colors.transparent,
-            child: InkWell(
-              onTap: isEnabled ? widget.onPressed : null,
+    return Semantics(
+      button: true,
+      enabled: isEnabled,
+      label: widget.text,
+      excludeSemantics: true,
+      onTap: isEnabled ? widget.onPressed : null,
+      child: GestureDetector(
+        onTapDown: isEnabled ? (_) => _controller.forward() : null,
+        onTapUp: isEnabled
+            ? (_) {
+                _controller.reverse();
+                HapticFeedback.lightImpact();
+              }
+            : null,
+        onTapCancel: isEnabled ? () => _controller.reverse() : null,
+        child: AnimatedBuilder(
+          animation: _scaleAnimation,
+          builder: (context, child) {
+            return Transform.scale(
+              scale: _scaleAnimation.value,
+              child: child,
+            );
+          },
+          child: Container(
+            width: widget.width ?? double.infinity,
+            height: widget.height,
+            decoration: BoxDecoration(
+              gradient: gradient,
+              color: backgroundColor,
               borderRadius: BorderRadius.circular(radius),
-              child: Center(
-                child: widget.isLoading
-                    ? SizedBox(
-                        width: 22,
-                        height: 22,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2.2,
-                          color: variant == CustomButtonVariant.primary
-                              ? Colors.white
-                              : AppColors.primary,
-                        ),
-                      )
-                    : Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 14),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (widget.icon != null) ...[
-                              Icon(
-                                widget.icon,
-                                color: iconColor,
-                                size: 19,
-                              ),
-                              const SizedBox(width: 8),
-                            ],
-                            Flexible(
-                              child: Text(
-                                widget.text,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.w600,
-                                  color: textColor,
-                                  letterSpacing: 0.1,
+              border: border,
+              boxShadow: shadows,
+            ),
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                onTap: isEnabled ? widget.onPressed : null,
+                borderRadius: BorderRadius.circular(radius),
+                child: Center(
+                  child: widget.isLoading
+                      ? SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.2,
+                            color: variant == CustomButtonVariant.primary
+                                ? Colors.white
+                                : AppColors.primary,
+                          ),
+                        )
+                      : Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (widget.icon != null) ...[
+                                Icon(
+                                  widget.icon,
+                                  color: iconColor,
+                                  size: 19,
+                                ),
+                                const SizedBox(width: 8),
+                              ],
+                              Flexible(
+                                child: Text(
+                                  widget.text,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w600,
+                                    color: textColor,
+                                    letterSpacing: 0.1,
+                                  ),
                                 ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
-                      ),
+                ),
               ),
             ),
           ),

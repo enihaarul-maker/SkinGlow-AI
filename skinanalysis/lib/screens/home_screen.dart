@@ -14,6 +14,7 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
+  final GlobalKey _workspaceStackKey = GlobalKey();
   int _currentIndex = 0;
 
   @override
@@ -63,6 +64,7 @@ class _HomeScreenState extends State<HomeScreen> {
       onOpenIngredients: () => Navigator.pushNamed(context, '/ingredient-checker'),
       onOpenCompare: () => Navigator.pushNamed(context, '/scan-comparison'),
       child: IndexedStack(
+        key: _workspaceStackKey,
         sizing: StackFit.expand,
         index: _currentIndex,
         children: screens,

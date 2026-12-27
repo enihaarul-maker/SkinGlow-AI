@@ -702,7 +702,9 @@ def execute_all_web_cases() -> list[TestCaseRecord]:
             wait_for_label(drv, expected_sub, 8.0)
             for vw, vh in [(1440, 900), (390, 844)]:
                 drv.set_window_size(vw, vh)
-                time.sleep(0.2)
+                wait_for_label(drv, expected_sub, 3.0)
+                wait_for_label(drv, "Analyze Skin", 3.0)
+                time.sleep(0.15)
                 su = get_snapshot(drv)
                 btn_disabled = is_semantic_disabled(drv, "Analyze Skin")
                 ok_u = (
@@ -722,7 +724,8 @@ def execute_all_web_cases() -> list[TestCaseRecord]:
         # Check Retake Photo resets back to chooser (WEB-175..WEB-176)
         for vw, vh in [(1440, 900), (390, 844)]:
             drv.set_window_size(vw, vh)
-            time.sleep(0.15)
+            wait_for_label(drv, "Retake Photo", 3.0)
+            time.sleep(0.1)
             retake_ok = False
             if click_semantic(drv, "Retake Photo"):
                 retake_ok = wait_for_label(drv, "Choose Gallery", 4.0)
@@ -740,6 +743,7 @@ def execute_all_web_cases() -> list[TestCaseRecord]:
             _run_upload_probe("landscape_uncropped", "landscape", "Ready for Analysis", False)
 
         drv.set_window_size(1440, 900)
+        wait_for_label(drv, "Retake Photo", 3.0)
         click_semantic(drv, "Retake Photo")
         wait_for_label(drv, "Choose Gallery", 4.0)
 
@@ -753,6 +757,7 @@ def execute_all_web_cases() -> list[TestCaseRecord]:
         ]:
             _run_upload_probe(c_key, f_key, exp_badge, exp_dis)
             drv.set_window_size(1440, 900)
+            wait_for_label(drv, "Retake Photo", 3.0)
             click_semantic(drv, "Retake Photo")
             wait_for_label(drv, "Choose Gallery", 4.0)
 
@@ -762,7 +767,8 @@ def execute_all_web_cases() -> list[TestCaseRecord]:
             picked = upload_file_via_flutter_picker(drv, "Choose Gallery", fixtures["portrait"])
             ready = wait_for_label(drv, "Ready for Analysis", 8.0)
             drv.set_window_size(vw, vh)
-            time.sleep(0.2)
+            wait_for_label(drv, "Analyze Skin", 4.0)
+            time.sleep(0.15)
             clicked_an = click_semantic(drv, "Analyze Skin")
             reached_rep = wait_for_label(drv, "Condition Scores", 10.0)
             s_an = get_snapshot(drv)
@@ -1017,8 +1023,11 @@ def execute_all_web_cases() -> list[TestCaseRecord]:
             if splash_rem > 0:
                 time.sleep(splash_rem)
             wait_for_label(drv, "SKINCARE STUDIO", 5.0)
-            click_semantic(drv, "History", exact=True)
-            wait_for_label(drv, "Saved Analysis Reports", 7.0)
+            if not click_semantic(drv, "History", exact=True):
+                click_semantic(drv, "History")
+            if not (wait_for_label(drv, "Saved Analysis Reports", 6.0) or wait_for_label(drv, "SKIN JOURNAL ARCHIVE", 2.0)):
+                click_semantic(drv, "History")
+                wait_for_label(drv, "Saved Analysis Reports", 6.0)
             refresh_ok = refresh_ok or bool(
                 drv.execute_script(
                     "return !!sessionStorage.getItem('__injected401_seen') && sessionStorage.getItem('__refresh_200_seen') === '1';"

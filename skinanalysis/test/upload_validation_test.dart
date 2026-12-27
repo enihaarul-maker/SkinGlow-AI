@@ -2,12 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:skinanalysis/screens/upload_screen.dart';
 import 'package:skinanalysis/services/api_service.dart';
 import 'package:skinanalysis/utils/api_adapter.dart';
 import 'package:skinanalysis/widgets/custom_button.dart';
+import 'package:skinanalysis/widgets/editorial_shell.dart';
 
 Uint8List _buildTestPng(int w, int h) {
   int crc32(List<int> data) {
@@ -357,4 +359,125 @@ void main() {
     expect(find.text('Not Ready — No Face Detected'), findsOneWidget);
     expect(tester.widget<CustomButton>(analyzeFinder).onPressed, isNull);
   });
+
+  testWidgets(
+    'Workspace resize 1440x900 <-> 390x844 preserves upload badge, disabled semantics, Retake reset, and Analyze navigation',
+    (tester) async {
+      final stackKey = GlobalKey();
+      final bytes = _buildTestPng(60, 80);
+      String? nextValidationError;
+      final List<String> pushedRoutes = [];
+      final semanticsHandle = tester.ensureSemantics();
+
+      Future<void> setViewport(Size size) async {
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1.0;
+        await tester.pumpAndSettle();
+      }
+
+      addTearDown(tester.view.resetPhysicalSize);
+      await setViewport(const Size(1440, 900));
+
+      final uploadPage = UploadScreen(
+        pickImageOverride: (_) async => (bytes: bytes, name: 'portrait.jpg'),
+        validateImageOverride: (_, _) async {
+          if (nextValidationError != null) {
+            throw ApiException('Validation rejected', statusCode: 400, errorCode: nextValidationError);
+          }
+          return {'status': 'success'};
+        },
+        scanSubmitOverride: (_, _) async => {
+          'id': 'scan-resize-1',
+          'user_id': 'u1',
+          'image_path': 'uploads/portrait.jpg',
+          'analysis_date': '2026-12-27T06:00:00Z',
+          'overall_score': 88.0,
+          'acne_score': 90.0,
+          'redness_score': 87.0,
+          'dryness_score': 86.0,
+          'dark_spots_score': 89.0,
+          'recommendations': '[]',
+          'quality_status': 'PASSED',
+          'confidence_score': 0.94,
+        },
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          routes: {
+            '/analysis-report': (_) {
+              pushedRoutes.add('/analysis-report');
+              return const Scaffold(body: Text('Condition Scores'));
+            },
+          },
+          home: EditorialWorkspaceShell(
+            currentIndex: 1,
+            onTabSelected: (_) {},
+            child: IndexedStack(
+              key: stackKey,
+              sizing: StackFit.expand,
+              index: 1,
+              children: [
+                const SizedBox.shrink(),
+                uploadPage,
+                const SizedBox.shrink(),
+                const SizedBox.shrink(),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 1. Valid upload at 1440x900 -> resize to 390x844 preserves Ready badge & enabled Analyze Skin
+      await tester.tap(find.text('Choose Gallery'));
+      await tester.pumpAndSettle();
+      expect(find.text('Ready for Analysis'), findsOneWidget);
+
+      await setViewport(const Size(390, 844));
+      expect(find.text('Ready for Analysis'), findsOneWidget);
+      final validAnalyzeNode = tester.getSemantics(find.widgetWithText(CustomButton, 'Analyze Skin'));
+      expect(validAnalyzeNode.flagsCollection.isEnabled, ui.Tristate.isTrue);
+
+      // 2. Retake Photo at 390x844 resets cleanly back to chooser
+      final retakeFinder = find.widgetWithText(CustomButton, 'Retake Photo');
+      await tester.ensureVisible(retakeFinder);
+      await tester.tap(retakeFinder);
+      await tester.pumpAndSettle();
+      expect(find.text('Choose Gallery'), findsOneWidget);
+      expect(find.text('Ready for Analysis'), findsNothing);
+
+      // 3. Invalid upload at 1440x900 -> resize to 390x844 preserves rejection badge & disabled Semantics
+      await setViewport(const Size(1440, 900));
+      nextValidationError = 'FACE_TOO_SMALL';
+      await tester.tap(find.text('Choose Gallery'));
+      await tester.pumpAndSettle();
+      expect(find.text('Not Ready — Face Too Small'), findsOneWidget);
+
+      await setViewport(const Size(390, 844));
+      expect(find.text('Not Ready — Face Too Small'), findsOneWidget);
+      final disabledAnalyzeNode = tester.getSemantics(find.widgetWithText(CustomButton, 'Analyze Skin'));
+      expect(disabledAnalyzeNode.flagsCollection.isEnabled, ui.Tristate.isFalse);
+
+      // Reset at 1440x900 cleanly
+      await setViewport(const Size(1440, 900));
+      await tester.tap(find.widgetWithText(CustomButton, 'Retake Photo'));
+      await tester.pumpAndSettle();
+      expect(find.text('Choose Gallery'), findsOneWidget);
+
+      // 4. Valid upload at 1440x900 -> resize to 390x844 -> Analyze Skin navigates to Analysis Report
+      nextValidationError = null;
+      await tester.tap(find.text('Choose Gallery'));
+      await tester.pumpAndSettle();
+      await setViewport(const Size(390, 844));
+      final analyzeBtnMobile = find.widgetWithText(CustomButton, 'Analyze Skin');
+      await tester.ensureVisible(analyzeBtnMobile);
+      await tester.tap(analyzeBtnMobile);
+      await tester.pumpAndSettle();
+
+      expect(pushedRoutes, ['/analysis-report']);
+      expect(find.text('Condition Scores'), findsOneWidget);
+      semanticsHandle.dispose();
+    },
+  );
 }
